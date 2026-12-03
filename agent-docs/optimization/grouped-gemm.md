@@ -132,6 +132,8 @@ torch 2.11 builds no fused bf16 grouped GEMM for compute capability 12.x (RTX PR
 
 Measured on one RTX PRO 6000 at Inkling-2-Mini's expert shapes (hidden 2304, expert width 1152, top-8, Dirichlet(0.5) routing), median of 12 (HF job `6b11e6639a452457e18639ef`). At 1k tokens (64 rows per expert) the kernels take 1.02, 0.58, 0.57 and 1.03 ms for the gate-up forward, down forward, down input grad and gate-up input grad against torch's 1.80, 1.40, 1.77 and 1.81. At 8k tokens (512 rows per expert) the best tile sums to 10.08 ms against torch's 9.89, so torch keeps that shape. Outputs match torch's to its own max relative error against fp32 (0.0030 forward, 0.0022 weight grad). A padded `bmm` per projection loses at both sizes under that routing, since the hottest expert sets the padding (6.95 and 57.7 ms against torch's 5.60 and 11.33 for both projections' forward and input grad; HF job `6b11e6169a452457e18639b4`).
 
+End to end on `inkling2-mini-sft-lora-1gpu` (one RTX PRO 6000, `compare.py`, 3 repeats, HF job `6b11eb81eac0109646acbf88`), the 1k-token point runs 1.51x faster, 765.6 against 1,153 tokens/s per GPU, with the step-1 grad norm at 0.5285 against 0.5233. The 8k point keeps torch's loop and runs the same, 1,654 tokens/s and an identical grad norm.
+
 ### Detection and disabling
 
 At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is on and `supports_grouped_mm()` (`halo/hardware.py`) holds: CUDA is available and the compute capability is 9.0 or above. A run asking for grouped GEMM on pre-SM90 hardware gets the loop path. A failing capability read raises, because the answer picks the expert weight layout, which every rank must share.
