@@ -3,6 +3,7 @@
 module computing anything else keeps its forward, and the kernels' arithmetic is the module's forward and its
 autograd backward."""
 
+import pytest
 import torch
 import torch.nn as nn
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
@@ -87,6 +88,4 @@ def test_the_kernel_arithmetic_is_the_modules_forward_and_autograd_backward():
 
 
 if __name__ == "__main__":
-    import pytest
-
     raise SystemExit(pytest.main([__file__, "-v"]))
