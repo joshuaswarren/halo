@@ -39,7 +39,7 @@ class _RecordingDispatcher:
     def __init__(self, events: list):
         self.events = events
 
-    def dispatch(self, flat, experts, weights, *, owner):
+    def dispatch(self, flat, experts, weights, *, owner, ensured=False):
         self.events.append(("dispatch",))
         return flat, experts, weights, None, None
 
@@ -480,9 +480,9 @@ def test_the_native_fp8_backward_warms_each_trainable_banks_long_group_wgrad(mon
 class _ScopeCachingDispatcher(_RecordingDispatcher):
     """Takes its owner's replay slot, the way ``DeepEPDispatcher.dispatch`` does in a recompute scope."""
 
-    def dispatch(self, flat, experts, weights, *, owner):
+    def dispatch(self, flat, experts, weights, *, owner, ensured=False):
         active_recompute_scope().slot(owner, "dispatch").setdefault("flat", flat.detach())
-        return super().dispatch(flat, experts, weights, owner=owner)
+        return super().dispatch(flat, experts, weights, owner=owner, ensured=ensured)
 
 
 class _ScopeCachingLayer(_RecordingLayer):
