@@ -125,7 +125,7 @@ def _tensors_match(model, reference_sd) -> tuple[bool, str]:
 
 def _matches_patched_reference(model, reference, ep_config) -> tuple[bool, str]:
     """Every tensor of the lazily loaded EP model equals the dequantized reference patched the same way, in whatever
-    layout the family's EP layer stores: gpt-oss keeps ``[E, H, 2M]``, de-interleaved for grouped GEMM and ETP."""
+    layout the family's EP layer stores: gpt-oss keeps ``[E, H, 2M]``, de-interleaved for ETP."""
     patched = apply_ep_layers(copy.deepcopy(reference), ep_config).state_dict()
     live = model.state_dict()
     if set(live) != set(patched):

@@ -165,10 +165,8 @@ def _required_attrs(kind: ExpertLayoutKind, present: set[str]) -> set[str]:
         return set(SEPARATE_MLP_PROJECTIONS)
     if kind not in _FUSED_GATE_UP_KINDS:
         raise ValueError(f"No streaming-merge attribute set for expert layout kind {kind.name}.")
-    halves = [attr for attr in ("gate_proj", "up_proj") if attr in present or f"{attr}_gmm" in present]
-    if halves:
-        suffix = "_gmm" if any(attr.endswith("_gmm") for attr in present) else ""
-        return {"gate_proj" + suffix, "up_proj" + suffix, "down_proj"}
+    if any(attr in present for attr in ("gate_proj", "up_proj")):
+        return {"gate_proj", "up_proj", "down_proj"}
     return {"gate_up_proj", "down_proj"}
 
 

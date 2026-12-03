@@ -59,8 +59,8 @@ def test_fused_key_vocabulary_covers_the_expert_biases():
 def test_gptoss_expert_roots_extend_the_base_rather_than_restate_them():
     """A missing root drops that weight from grad-sync registration: DP divergence with no error."""
     assert set(GLU_PROJECTIONS) <= set(EPGptOssMoELayer.FAMILY.expert_weight_roots)
-    gmm_keys = {f"{half}_proj_gmm{suffix}" for half in ("gate", "up") for suffix in ("", "_bias")}
-    assert gmm_keys <= set(EPGptOssMoELayer.FAMILY.expert_weight_roots)
+    bias_keys = {"gate_proj_bias", "up_proj_bias", "gate_up_proj_bias", "down_proj_bias"}
+    assert bias_keys <= set(EPGptOssMoELayer.FAMILY.expert_weight_roots)
 
 
 def test_gptoss_layout_refuses_a_key_it_has_no_branch_for():

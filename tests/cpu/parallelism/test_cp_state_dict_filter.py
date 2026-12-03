@@ -52,12 +52,12 @@ def test_hybrid_model_stale_dense_duplicates_dropped():
 
 
 def test_no_substring_collisions_on_sparse_layers():
-    """Only exact relative-key matches are stale: ``.mlp.gate_proj`` substring-hits ``.mlp.gate_proj_gmm``."""
+    """Only exact relative-key matches are stale: ``.mlp.gate_proj`` substring-hits ``.mlp.gate_proj_bias``."""
     keys = {
         "model.layers.0.mlp.gate_proj.weight",
         "model.layers.0.mlp.down_proj.weight",
         "model.layers.1.mlp.router.weight",
-        "model.layers.1.mlp.gate_proj_gmm",
+        "model.layers.1.mlp.gate_proj_bias",
         "model.layers.1.mlp.down_proj_bias",
     }
     assert stale_dense_mlp_keys(keys) == set()

@@ -184,7 +184,7 @@ def reject_stock_adamw_on_mixed_params(optim: str, config, model_config) -> None
         return
     raise ValueError(
         f"optim={optim!r} cannot mix the plain-tensor expert FFN params (EP rank-local experts, "
-        f"or the grouped-GEMM gate_proj_gmm/up_proj_gmm split at expert_parallel_size=1) with the "
+        f"or the grouped-GEMM expert banks at expert_parallel_size=1) with the "
         f"FSDP2 DTensor non-expert params: aten._fused_adamw_ raises 'mixed torch.Tensor and DTensor' "
         f"at the first step. Use AdamWBF16 (bf16=true, the production default, or "
         f"bf16_optimizer=true — its per-parameter path is DTensor-aware), or "

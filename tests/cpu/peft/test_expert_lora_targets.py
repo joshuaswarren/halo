@@ -47,10 +47,10 @@ def test_spec_default_projections_are_all_three():
     assert ExpertLoraSpec(r=8, alpha=16).projections == frozenset({"gate", "up", "down"})
 
 
-def test_spec_adapts_fused_and_separate_and_gmm_attrs():
+def test_spec_adapts_fused_and_separate_attrs():
     spec = ExpertLoraSpec(r=8, alpha=16)  # all projections
-    # fused gate_up covers gate+up; separate and de-interleaved variants each covered
-    for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj", "gate_proj_gmm", "up_proj_gmm"):
+    # fused gate_up covers gate+up; the separate variants each covered
+    for attr in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
         assert spec.adapts(attr), attr
 
 

@@ -115,22 +115,22 @@ def test_fused_glu_grads_gather_into_the_split_per_expert_layout():
     _assert_split_per_expert(gathered, ("down_proj",), layer.down_proj.grad.transpose(1, 2))
 
 
-@pytest.mark.parametrize("grouped_gemm", [False, True])
-def test_gptoss_grads_keep_the_interleaved_matmul_layout_with_biases(grouped_gemm):
-    """The grouped-GEMM path stores the pair de-interleaved, so gradients are re-interleaved on the way out."""
+@pytest.mark.parametrize("halves_apart", [False, True])
+def test_gptoss_grads_keep_the_interleaved_matmul_layout_with_biases(halves_apart):
+    """Expert TP stores the pair apart, so its gradients are re-interleaved on the way out."""
     torch.manual_seed(2)
     down = {"down_proj": (LOCAL_EXPERTS, INTER, HIDDEN), "down_proj_bias": (LOCAL_EXPERTS, HIDDEN)}
-    if grouped_gemm:
+    if halves_apart:
         layer = _layer(
             EPGptOssMoELayer,
-            gate_proj_gmm=(LOCAL_EXPERTS, HIDDEN, INTER),
-            up_proj_gmm=(LOCAL_EXPERTS, HIDDEN, INTER),
-            gate_proj_gmm_bias=(LOCAL_EXPERTS, INTER),
-            up_proj_gmm_bias=(LOCAL_EXPERTS, INTER),
+            gate_proj=(LOCAL_EXPERTS, HIDDEN, INTER),
+            up_proj=(LOCAL_EXPERTS, HIDDEN, INTER),
+            gate_proj_bias=(LOCAL_EXPERTS, INTER),
+            up_proj_bias=(LOCAL_EXPERTS, INTER),
             **down,
         )
-        gate_up = torch.stack([layer.gate_proj_gmm.grad, layer.up_proj_gmm.grad], dim=-1).flatten(-2)
-        gate_up_bias = torch.stack([layer.gate_proj_gmm_bias.grad, layer.up_proj_gmm_bias.grad], dim=-1).flatten(-2)
+        gate_up = torch.stack([layer.gate_proj.grad, layer.up_proj.grad], dim=-1).flatten(-2)
+        gate_up_bias = torch.stack([layer.gate_proj_bias.grad, layer.up_proj_bias.grad], dim=-1).flatten(-2)
     else:
         layer = _layer(
             EPGptOssMoELayer,

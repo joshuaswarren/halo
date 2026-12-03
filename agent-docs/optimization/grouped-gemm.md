@@ -134,13 +134,14 @@ At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is o
 
 Every EP MoE family ([roster](../parallelism/expert-parallelism.md#supported-models)) uses grouped GEMM, and
 the call count follows the stored weight layout. A family keeping the fused `gate_up_proj` pair runs 2 calls
-(gate_up + down). Three store the halves apart and run 3 (gate + up + down): Qwen3 MoE splits its pre-fused
-tensors at init, GPT-OSS de-interleaves its interleaved pair, and Bailing/Ling stacks its per-expert modules.
-Nemotron-H's experts have no gate and run 2 (up + down).
+(gate_up + down), GPT-OSS over its interleaved pair. Two store the halves apart and run 3 (gate + up + down): Qwen3
+MoE splits its pre-fused tensors at init, and Bailing/Ling stacks its per-expert modules. Nemotron-H's experts have no
+gate and run 2 (up + down).
 
 The GLU activation and multiply run as one fused Triton kernel wherever the family's activation allows
 ([GLM-4 → Fused SwiGLU](../models/glm4.md#fused-swiglu) lists who gets which); GPT-OSS's clamped SwiGLU
-has its own kernel (`GluCombine.gptoss`, `halo/kernels/fused_glu.py`).
+has its own kernel (`GluCombine.gptoss`, `halo/kernels/fused_glu.py`), which reads the interleaved projection
+output in place (`GluCombine.interleaved`).
 
 > [!NOTE]
 > **Expert Tensor Parallelism**
@@ -169,7 +170,7 @@ All EP MoE layers store expert weights in matmul convention `[E, K, N]` (so `A @
 - **Qwen3**: pre-fused `gate_up_proj [E, 2M, H]` chunked to gate/up and transposed to `[E, H, M]`; `down_proj [E, H, M]` to `[E, M, H]` (`EPQwen3MoELayer` raises at construction if the experts container is not pre-fused).
 - **Fused-GLU families** (everything but Qwen3, Bailing, GptOss and Nemotron-H): transposed from `F.linear` convention in `_init_fused_glu_params`, `gate_up_proj` to `[E, H, 2M]` and `down_proj` to `[E, M, H]`.
 - **Nemotron-H**: `up_proj` and `down_proj` transposed the same way, at the latent's width L in place of the hidden's: `[E, L, M]` and `[E, M, L]`.
-- **GptOss**: matmul convention natively; the interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) is de-interleaved at init into `gate_proj_gmm`/`up_proj_gmm [E, H, M]` (even/odd cols), avoiding stride-2 slicing on `grouped_mm` output.
+- **GptOss**: matmul convention natively; the interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) is stored as shipped, and the activation kernel reads its even and odd columns in place.
 
 Each family's `ExpertLayout` reverses its conversion on save, so checkpoints stay compatible with the original architecture and non-EP inference. See [Checkpoints](../reference/checkpoints.md).
 
