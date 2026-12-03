@@ -42,9 +42,9 @@ _LLAMA_RMS_NORM_BODY = (
 )
 
 # Wrappers carry no decoder classes; their text tower may be either sibling, or the wrapper runs its own head
-# (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong.
+# (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong. `gemma4` left this set when upstream registered
+# an applier for the wrapper itself, which the `gemma4` spec delegates to.
 RESOLVED_THROUGH_TEXT_CONFIG = {
-    "gemma4": "gemma4_text",
     "lfm2_vl": "lfm2",
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
@@ -134,12 +134,15 @@ def test_a_listed_wrapper_can_only_wrap_the_family_it_is_listed_under(subtests):
     """A wrapper pinned to the wrong sibling patches classes the model never instantiates and reports every kernel
     as applied."""
     # Item access: transformers' lazy mapping resolves a type on ``[]`` only, and its ``get`` answers None.
+    # A delegating spec may list a wrapper upstream registers its own applier for (gemma4): that applier patches
+    # the wrapper's forward, so there is no tower for the spec's roles to miss.
     wrappers = [
         (spec, model_type)
         for spec in LIGER_FAMILY_SPECS
         for model_type in spec.model_types
         if model_type in CONFIG_MAPPING
         and "text_config" in (getattr(CONFIG_MAPPING[model_type], "sub_configs", None) or {})
+        and not (spec.delegates_to_upstream and model_type in MODEL_TYPE_TO_APPLY_LIGER_FN)
     ]
     assert wrappers, "no listed model type is a composite wrapper"
     for spec, model_type in wrappers:

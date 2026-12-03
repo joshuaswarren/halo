@@ -110,20 +110,39 @@ def test_flce_is_never_applied_through_a_multimodal_wrappers_text_tower(monkeypa
     assert applied["fused_linear_cross_entropy"] is True and applied["cross_entropy"] is False
 
 
-def test_a_wrapper_upstream_registers_still_resolves_to_its_towers_toolkit_applier(monkeypatch):
-    """liger-kernel's `gemma4` applier runs its swaps over classes the `gemma4_text` spec takes over, so it is never
-    called."""
-    upstream_wrapper = _RecordingApplier()
-    tower = _RecordingApplier()
-    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "gemma4", upstream_wrapper)
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", tower)
-    applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
-    assert tower.calls == [applied]
-    assert upstream_wrapper.calls == [], "upstream's wrapper applier ran over the toolkit-owned tower"
+def test_a_wrapper_upstream_registers_resolves_to_its_own_toolkit_spec(monkeypatch):
+    """liger-kernel's `gemma4` applier patches the wrapper's own head, so the `gemma4` spec delegates to it rather
+    than resolving through the text tower — the fused loss reaches `Gemma4ForConditionalGeneration`, the class
+    every `gemma4` checkpoint instantiates."""
+    toolkit = dispatch._TOOLKIT_LIGER_APPLIERS["gemma4"]
+    assert toolkit.upstream is MODEL_TYPE_TO_APPLY_LIGER_FN["gemma4"]
+    resolved, applier = dispatch._resolve_applier("gemma4", "gemma4_text")
+    assert resolved == "gemma4" and applier is toolkit
+    assert toolkit.hands_upstream("fused_linear_cross_entropy")
+    assert not (toolkit.hands_upstream("rms_norm") or toolkit.hands_upstream("geglu"))
 
+    # The tower's own applier still serves a `gemma4_text` checkpoint.
+    tower = _RecordingApplier()
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", tower)
+    applied = dispatch.apply_liger_kernel(types.SimpleNamespace(model_type="gemma4_text", text_config=None), None)
+    assert tower.calls == [applied]
+
+    # A wrapper upstream registers but the toolkit does not list still resolves to upstream's own entry.
+    upstream_wrapper = _RecordingApplier()
     monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "wrapper_of_an_upstream_tower", upstream_wrapper)
     dispatch.apply_liger_kernel(_wrapper_config("wrapper_of_an_upstream_tower", "llama"), {"cross_entropy": False})
     assert len(upstream_wrapper.calls) == 1
+
+
+def test_the_gemma4_wrapper_applies_the_fused_loss_by_default(monkeypatch):
+    """Its spec delegates to the applier that patches `Gemma4ForConditionalGeneration.forward` — FLCE is the
+    family default precisely because it now reaches the head the checkpoint runs."""
+    applier = _RecordingApplier()
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4", applier)
+    applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
+    assert applied["fused_linear_cross_entropy"] is True
+    assert applied["cross_entropy"] is False
+    assert applier.calls == [applied]
 
 
 def test_an_upstream_applier_gets_cross_entropy_off_and_the_scoped_patch(monkeypatch):

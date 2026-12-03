@@ -270,6 +270,23 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
+    # The `gemma4` wrapper is what every multimodal checkpoint loads as (`text_only_model` is refused:
+    # transformers' CausalLM mapping names `Gemma4ForConditionalGeneration` itself). Upstream's `gemma4`
+    # applier installs its fused forward on that class, the one that runs `lm_head` and the loss, so FLCE
+    # reaches the labels path and is the default: the [B*S, 262144] logits plane that binds 32k-token
+    # steps never materializes. The same tower takeovers apply — upstream's wrapper applier serves
+    # rms_norm/geglu through the text classes the spec patches.
+    LigerFamilySpec(
+        model_types=("gemma4",),
+        modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rms_norm=("Gemma4RMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("Gemma4TextMLP",),
+        flce_default=True,
+        delegates_to_upstream=True,
+        upstream_off=("geglu", "rms_norm"),
+    ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
     # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
     # declares no role: the run keeps the scoped cross-entropy. The composite's own head scales and softcaps.
