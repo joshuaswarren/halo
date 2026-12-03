@@ -79,11 +79,32 @@ class EPFrozenBankMixin:
     ) -> torch.Tensor:
         if not self.has_frozen_banks:
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
-        return frozen_bank_grouped_mm(x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs)
+        weight = self._prefetched_bank_weight(weight_attr)
+        return frozen_bank_grouped_mm(
+            x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs, weight=weight
+        )
+
+    def _prefetched_bank_weight(self, weight_attr: str) -> torch.Tensor | None:
+        """The weight ``_prefetch_frozen_bank_weights`` ran beside the dispatch: the compute stream waits on the
+        side stream once per layer, then reads the tensor for the rest of the step."""
+        prefetched = getattr(self, "_prefetched_bank_weights", None)
+        if not prefetched or weight_attr not in prefetched:
+            return None
+        weight = prefetched[weight_attr]
+        if weight.is_cuda and not self._prefetched_bank_synced:
+            current = torch.cuda.current_stream(weight.device)
+            current.wait_stream(self._prefetched_bank_stream)
+            for bank in prefetched.values():
+                bank.record_stream(current)
+            self._prefetched_bank_synced = True
+        return weight
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         if not self.has_frozen_banks:
             return super()._expert_base_proj_single(idx, x, weight_attr)
+        weight = self._prefetched_bank_weight(weight_attr)
+        if weight is not None:
+            return x @ weight[idx].to(x.dtype).t()
         with torch.no_grad():
             weight = self.build_frozen_bank(weight_attr).dequantize_linear(idx, idx + 1)[0]
         return x @ weight.to(x.dtype).t()

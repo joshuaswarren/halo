@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -329,6 +330,8 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        self._prefetch_frozen_bank_weights(flat.device)
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
@@ -347,7 +350,32 @@ class EPMoELayerBase(
             # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
+        # Every bank the compute consumed popped its prefetched weight; leftovers from an unused projection die here
+        # rather than hold a dequantized bank until the next step's prefetch.
+        self._prefetched_bank_weights = None
+        self._prefetched_bank_stream = None
         return combined
+
+    def _prefetch_frozen_bank_weights(self, device: torch.device) -> None:
+        """Kick every frozen bank's dequantize on the shared side stream so it overlaps the dispatch all-to-all: the
+        weights read no token. The recompute pass skips it — its dispatcher replays with no all-to-all to hide
+        behind, and its grouped-mm ctx already hands the dequantized bank to its own backward."""
+        self._prefetched_bank_weights = None
+        self._prefetched_bank_stream = None
+        if not getattr(self, "has_frozen_banks", False) or device.type != "cuda" or in_backward_pass():
+            return
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        if idx not in _shared_overlap_streams:
+            _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
+        side = _shared_overlap_streams[idx]
+        side.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(side), torch.no_grad():
+            weights = {
+                name: self.build_frozen_bank(name).dequantize_linear() for name in self._frozen_formats
+            }
+        self._prefetched_bank_weights = weights
+        self._prefetched_bank_stream = side
+        self._prefetched_bank_synced = False
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

@@ -353,23 +353,46 @@ def _counting_dequants(bank: FrozenExpertBank, monkeypatch) -> list:
 def test_a_forward_inside_the_backward_pass_hands_its_dequant_over(monkeypatch):
     """A reentrant checkpoint's recompute runs its forward inside the backward pass: that ctx's backward then reads
     the dequantized bank it just computed instead of dequantizing a third time."""
-    bank = _random_nvfp4_bank(2, 4, 2 * FUSED_DEQUANT_BLOCK)
+    bank = _random_nvfp4_bank(2, 16, 64)
     calls = _counting_dequants(bank, monkeypatch)
     monkeypatch.setattr(frozen_bank, "in_backward_pass", lambda: True)
-    x = torch.randn(5, bank.in_features, dtype=torch.bfloat16, requires_grad=True)
-    frozen_bank_grouped_mm(x, bank, offs=None).float().sum().backward()
+    x, offs = _grouped_inputs(bank, (5, 0))
+    frozen_bank_grouped_mm(x.requires_grad_(True), bank, offs=offs).float().sum().backward()
     assert len(calls) == 1
     assert x.grad.abs().max() > 0
 
 
 def test_an_original_pass_dequantizes_again_in_backward(monkeypatch):
     """The plain fwd/bwd contract is unchanged: no stash on the forward ctx, so backward dequantizes."""
-    bank = _random_nvfp4_bank(2, 4, 2 * FUSED_DEQUANT_BLOCK)
+    bank = _random_nvfp4_bank(2, 16, 64)
     calls = _counting_dequants(bank, monkeypatch)
-    x = torch.randn(5, bank.in_features, dtype=torch.bfloat16, requires_grad=True)
-    frozen_bank_grouped_mm(x, bank, offs=None).float().sum().backward()
+    x, offs = _grouped_inputs(bank, (5, 0))
+    frozen_bank_grouped_mm(x.requires_grad_(True), bank, offs=offs).float().sum().backward()
     assert len(calls) == 2
     assert x.grad.abs().max() > 0
+
+
+def test_a_prefetched_weight_skips_the_forwards_dequantize(monkeypatch):
+    """A bank dequantized beside the dispatch enters the GEMM already materialized: forward runs no dequantize of
+    its own, output and input grad match the dequantized-weight GEMM, and backward still dequantizes (the ctx
+    holds nothing more than the plain pass's)."""
+    bank = _random_nvfp4_bank(4, 16, 64)
+    x, offs = _grouped_inputs(bank, (3, 0, 5, 2))
+    weight = bank.dequantize_linear()
+    calls = _counting_dequants(bank, monkeypatch)
+
+    x_pref = x.clone().requires_grad_(True)
+    x_ref = x.clone().requires_grad_(True)
+    out_pref = frozen_bank_grouped_mm(x_pref, bank, offs=offs, weight=weight)
+    out_ref = F.grouped_mm(x_ref, weight.transpose(1, 2), offs=offs)
+    assert not calls
+    torch.testing.assert_close(out_pref, out_ref, rtol=0, atol=0)
+
+    cotangent = torch.randn(out_ref.shape, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
+    out_pref.backward(cotangent)
+    out_ref.backward(cotangent)
+    torch.testing.assert_close(x_pref.grad, x_ref.grad, rtol=0, atol=0)
+    assert len(calls) == 1  # the backward's own dequantize, as on the plain pass
 
 
 if __name__ == "__main__":
