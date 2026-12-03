@@ -11,8 +11,6 @@ LORA_PROJECTION_COVERAGE: dict[str, frozenset[str]] = {
     "gate_proj": frozenset({"gate"}),
     "up_proj": frozenset({"up"}),
     "down_proj": frozenset({"down"}),
-    "gate_proj_gmm": frozenset({"gate"}),
-    "up_proj_gmm": frozenset({"up"}),
 }
 EXPERT_PROJECTIONS: frozenset[str] = frozenset().union(*LORA_PROJECTION_COVERAGE.values())
 # ``lora_target_modules`` aliases that stand for the whole FFN.

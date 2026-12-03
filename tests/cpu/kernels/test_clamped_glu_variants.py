@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Three clamped-SwiGLU combines over one Triton kernel pair, identified only by the `GluCombine` tuple, so a flip
-is silent. The Triton body is `tests/gpu/kernels/test_fused_glu.py`'s."""
+is silent. The Triton body is `tests/gpu/kernels/test_fused_glu.py`'s; its interleaved addressing also runs here,
+under Triton's interpreter."""
 
 from collections.abc import Callable
 from typing import NamedTuple
@@ -18,6 +19,7 @@ from halo.kernels.fused_glu import (
     silu_then_clamp_mul_eager,
 )
 from tests.common.fake_cuda import CudaLike
+from tests.common.repo import probe_findings
 
 ALPHA = 1.702  # GptOss's; the only variant whose sigmoid is scaled.
 
@@ -152,11 +154,12 @@ class _RecordedKernel:
 
 
 class _RecordedPackedKernel(_RecordedKernel):
-    """The same record, over a ``[gate | up]`` input."""
+    """The same record, over a ``[gate | up]`` or an interleaved input."""
 
-    def apply(self, gate_up: torch.Tensor, combine) -> torch.Tensor:
+    def apply(self, gate_up: torch.Tensor, combine, interleaved: bool) -> torch.Tensor:
         self.calls.append(combine)
-        return _combine_math(*gate_up.chunk(2, dim=-1), combine)
+        halves = (gate_up[..., 0::2], gate_up[..., 1::2]) if interleaved else gate_up.chunk(2, dim=-1)
+        return _combine_math(*halves, combine)
 
 
 @pytest.mark.parametrize("limit", LIMITS)
@@ -174,17 +177,60 @@ def test_combine_hands_the_kernel_the_argument_tuple_of_its_variant(variant, lim
 
 @pytest.mark.parametrize("limit", LIMITS)
 @pytest.mark.parametrize("variant", _VARIANTS)
-def test_packed_form_hands_the_kernel_the_same_combine_as_the_separate_halves(variant, limit, monkeypatch):
-    """Another combine would change the activation only on layers storing a fused ``gate_up``."""
+def test_fused_forms_hand_the_kernel_the_same_combine_as_the_separate_halves(variant, limit, monkeypatch):
+    """Another combine would change the activation only on layers storing a fused ``gate_up``, in either layout."""
     separate, fused_rec = _RecordedKernel(), _RecordedPackedKernel()
     monkeypatch.setattr(fused_glu, "_FusedGLU", separate)
     monkeypatch.setattr(fused_glu, "_FusedPackedGLU", fused_rec)
     gate, up = _grid(limit)
     combine = variant.combine(limit)
     expected = combine(gate.as_subclass(CudaLike), up.as_subclass(CudaLike))
-    got = combine.packed(torch.cat([gate, up], dim=-1).as_subclass(CudaLike))
-    assert fused_rec.calls == separate.calls and len(separate.calls) == 1
-    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    packed = combine.packed(torch.cat([gate, up], dim=-1).as_subclass(CudaLike))
+    interleaved = combine.interleaved(torch.stack([gate, up], dim=-1).flatten(-2).as_subclass(CudaLike))
+    assert fused_rec.calls == separate.calls * 2 and len(separate.calls) == 1
+    torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+    torch.testing.assert_close(interleaved, expected, rtol=0, atol=0)
+
+
+_INTERPRETED_MARKER = "INTERLEAVED_GLU_FINDINGS:"
+# Triton's interpreter runs the kernel source on CPU tensors; it must be set before Triton is imported.
+_INTERPRETED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels.fused_glu import GluCombine, _FusedPackedGLU, gptoss_glu_eager
+
+findings = []
+combine = GluCombine.gptoss(1.702, 2.0)
+generator = torch.Generator().manual_seed(0)
+for rows, width in ((1, 5), (7, 64), (9, 1100)):
+    gate, up = (torch.randn(rows, width, generator=generator) * 3 for _ in range(2))
+    grad = torch.randn(rows, width, generator=generator)
+    outs, grads = {{}}, {{}}
+    for interleaved, fused in ((False, torch.cat([gate, up], -1)), (True, torch.stack([gate, up], -1).flatten(-2))):
+        fused.requires_grad_(True)
+        out = _FusedPackedGLU.apply(fused, combine, interleaved)
+        out.backward(grad)
+        halves = (fused.grad[:, 0::2], fused.grad[:, 1::2]) if interleaved else fused.grad.chunk(2, -1)
+        outs[interleaved], grads[interleaved] = out.detach(), torch.cat(halves, -1)
+    if not (torch.equal(outs[False], outs[True]) and torch.equal(grads[False], grads[True])):
+        findings.append(f"{{rows}}x{{width}}: the interleaved layout differs from [gate | up]")
+    eager_gate, eager_up = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    eager = gptoss_glu_eager(eager_gate, eager_up, combine.alpha, combine.limit)
+    eager.backward(grad)
+    if not torch.allclose(outs[True], eager, rtol=1e-5, atol=1e-5):
+        findings.append(f"{{rows}}x{{width}}: forward differs from the eager reference")
+    if not torch.allclose(grads[True], torch.cat([eager_gate.grad, eager_up.grad], -1), rtol=1e-5, atol=1e-5):
+        findings.append(f"{{rows}}x{{width}}: gradient differs from the eager reference")
+print("{_INTERPRETED_MARKER}" + "|".join(findings))
+"""
+
+
+def test_the_kernel_reads_and_writes_an_interleaved_pair_in_place():
+    """The kernel source under Triton's interpreter, in a fresh process: the interleaved layout gives the
+    ``[gate | up]`` layout's forward and gradient bit for bit, and both match the eager reference. A column stride
+    off by one swaps gate and up, which GptOss's asymmetric clamps show."""
+    assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 
 
 @pytest.mark.parametrize("limit", LIMITS)

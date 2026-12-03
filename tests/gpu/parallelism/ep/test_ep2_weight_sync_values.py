@@ -32,8 +32,6 @@ N_LAYERS = TINY_GPTOSS_CONFIG["num_hidden_layers"]
 
 # The grouped expert weights vLLM's fused loader expects, per MoE layer.
 EXPERT_KEYS = ("experts.gate_up_proj", "experts.down_proj")
-# EP-internal attribute names that must never reach vLLM (they hung it at ep1).
-FORBIDDEN_NAME_SUBSTRINGS = ("gate_proj_gmm", "up_proj_gmm")
 
 
 def build_model() -> GptOssForCausalLM:
@@ -58,34 +56,15 @@ def _materialize(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
-def _local_fused_gate_up(module) -> torch.Tensor | None:
-    """Re-interleave the grouped-mm pair. On SM90+ the EP layer never sets ``gate_up_proj``, so probing it alone
-    silently narrows the order contract to ``down_proj``."""
-    gate = getattr(module, "gate_proj_gmm", None)
-    up = getattr(module, "up_proj_gmm", None)
-    if gate is None or up is None:
-        return None
-    gate, up = _materialize(gate.data), _materialize(up.data)
-    fused = torch.empty(*gate.shape[:-1], gate.shape[-1] * 2, dtype=gate.dtype, device=gate.device)
-    fused[..., ::2] = gate
-    fused[..., 1::2] = up
-    return fused
-
-
 def local_expert_weights(model) -> dict[str, torch.Tensor]:
     shards = {}
     for name, module in model.named_modules():
         if not hasattr(module, "ep_config"):
             continue
         for key in EXPERT_KEYS:
-            attribute = key.split(".")[-1]
-            raw = getattr(module, attribute, None)
-            data = _materialize(raw.data) if raw is not None else None
-            if data is None and attribute == "gate_up_proj":
-                data = _local_fused_gate_up(module)
-            if data is None:
-                continue
-            shards[f"{name}.{key}"] = data.detach().float().cpu()
+            raw = getattr(module, key.split(".")[-1], None)
+            if raw is not None:
+                shards[f"{name}.{key}"] = _materialize(raw.data).detach().float().cpu()
     return shards
 
 
@@ -126,9 +105,6 @@ def run(ctx):
         checks["gathered_all_expert_tensors"] = len(gathered) == N_LAYERS * len(EXPERT_KEYS)
         checks["gathered_experts_are_global_count"] = bool(gathered) and all(
             tensor.shape[0] == NUM_EXPERTS for tensor in gathered.values()
-        )
-        checks["no_internal_gmm_leak"] = not any(
-            sub in name for name in recorder.names for sub in FORBIDDEN_NAME_SUBSTRINGS
         )
         checks["dense_params_forwarded"] = any("lm_head" in name or "embed" in name for name in recorder.names)
 

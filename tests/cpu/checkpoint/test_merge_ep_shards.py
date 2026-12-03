@@ -95,7 +95,7 @@ def test_shared_expert_params_are_not_grouped_as_routed_experts():
     assert set(rest) == set(shared)
 
 
-def test_transform_gptoss_no_gmm():
+def test_transform_gptoss_keeps_the_interleaved_pair():
     gate_up = torch.randn(E, H, 2 * M)
     down = torch.randn(E, M, H)
     result = _transform_gptoss(PREFIX_MLP, {"gate_up_proj": gate_up, "down_proj": down})
@@ -108,12 +108,12 @@ def test_transform_gptoss_no_gmm():
     assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj"], down)
 
 
-def test_transform_gptoss_gmm_interleaves_gate_up():
+def test_transform_gptoss_expert_tp_halves_interleave_gate_up():
     """Gate lands on even channels and up on odd ones; a swap silently corrupts the SwiGLU."""
     gate = torch.randn(E, H, M)
     up = torch.randn(E, H, M)
     down = torch.randn(E, M, H)
-    result = _transform_gptoss(PREFIX_MLP, {"gate_proj_gmm": gate, "up_proj_gmm": up, "down_proj": down})
+    result = _transform_gptoss(PREFIX_MLP, {"gate_proj": gate, "up_proj": up, "down_proj": down})
 
     gate_up = result[f"{PREFIX}.mlp.experts.gate_up_proj"]
     assert gate_up.shape == (E, H, 2 * M)
@@ -122,17 +122,17 @@ def test_transform_gptoss_gmm_interleaves_gate_up():
     assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj"], down)
 
 
-def test_transform_gptoss_gmm_with_bias():
+def test_transform_gptoss_expert_tp_halves_with_bias():
     gate, up, down = torch.randn(E, H, M), torch.randn(E, H, M), torch.randn(E, M, H)
     gate_bias, up_bias, down_bias = torch.randn(E, M), torch.randn(E, M), torch.randn(E, H)
     result = _transform_gptoss(
         PREFIX_MLP,
         {
-            "gate_proj_gmm": gate,
-            "up_proj_gmm": up,
+            "gate_proj": gate,
+            "up_proj": up,
             "down_proj": down,
-            "gate_proj_gmm_bias": gate_bias,
-            "up_proj_gmm_bias": up_bias,
+            "gate_proj_bias": gate_bias,
+            "up_proj_bias": up_bias,
             "down_proj_bias": down_bias,
         },
     )
@@ -144,7 +144,7 @@ def test_transform_gptoss_gmm_with_bias():
     assert torch.equal(result[f"{PREFIX}.mlp.experts.down_proj_bias"], down_bias)
 
 
-def test_transform_gptoss_no_gmm_with_bias():
+def test_transform_gptoss_keeps_the_interleaved_pair_with_bias():
     gate_up_bias = torch.randn(E, 2 * M)
     down_bias = torch.randn(E, H)
     result = _transform_gptoss(
@@ -297,10 +297,10 @@ def test_post_process_qwen3():
     assert f"{PREFIX}.mlp.gate.weight" in result
 
 
-def test_post_process_gptoss_gmm():
+def test_post_process_gptoss_expert_tp_halves():
     weights = {
-        f"{PREFIX}.mlp.gate_proj_gmm": torch.randn(E, H, M),
-        f"{PREFIX}.mlp.up_proj_gmm": torch.randn(E, H, M),
+        f"{PREFIX}.mlp.gate_proj": torch.randn(E, H, M),
+        f"{PREFIX}.mlp.up_proj": torch.randn(E, H, M),
         f"{PREFIX}.mlp.down_proj": torch.randn(E, M, H),
         f"{PREFIX}.mlp.router.weight": torch.randn(E, H),
     }
@@ -1015,12 +1015,10 @@ def test_expert_suffixes_include_gptoss_family_roots():
     """Guards the subclass walk reaching the per-family declarations, which a same-source test cannot since both
     sides would shrink together."""
     assert {
-        "gate_proj_gmm",
-        "up_proj_gmm",
-        "gate_proj_gmm_bias",
-        "up_proj_gmm_bias",
         "gate_up_proj",
         "gate_up_proj_bias",
+        "gate_proj_bias",
+        "up_proj_bias",
         "down_proj_bias",
     } <= set(EP_EXPERT_SUFFIXES)
 

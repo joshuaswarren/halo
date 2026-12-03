@@ -21,9 +21,6 @@ from tests.common.weight_sync import RecordingSender
 
 MODEL_NAME = GPT_OSS_20B
 
-# Must never reach vLLM.
-FORBIDDEN_NAME_SUBSTRINGS = ("gate_proj_gmm", "up_proj_gmm")
-
 
 def run(ctx):
     ensure_model_downloaded(MODEL_NAME, ctx.rank)
@@ -53,18 +50,16 @@ def run(ctx):
         names = recorder.names
         gate_up = [param for param in recorder.params if param.name.endswith("experts.gate_up_proj")]
         down = [param for param in recorder.params if param.name.endswith("experts.down_proj")]
-        forbidden = [n for n in names if any(sub in n for sub in FORBIDDEN_NAME_SUBSTRINGS)]
         # A raw ``...experts.gate_proj``/``up_proj``, unlike per-expert ``experts.N.gate_proj.weight``, is an internal
-        # leak too.
+        # leak.
         raw_split = [n for n in names if n.endswith(("experts.gate_proj", "experts.up_proj"))]
 
         log(f"  forwarded params: {len(names)}  gate_up_proj: {len(gate_up)}  down_proj: {len(down)}")
-        if forbidden:
-            log(f"  LEAKED internal names: {forbidden[:4]}")
+        if raw_split:
+            log(f"  LEAKED internal names: {raw_split[:4]}")
 
         checks["gate_up_present"] = len(gate_up) == n_ep_layers
         checks["down_present"] = len(down) == n_ep_layers
-        checks["no_internal_gmm_leak"] = len(forbidden) == 0
         checks["no_raw_split_leak"] = len(raw_split) == 0
         checks["gate_up_3d_grouped"] = all(len(p.shape) == 3 and p.shape[0] == num_experts for p in gate_up)
         checks["down_3d_grouped"] = all(len(p.shape) == 3 and p.shape[0] == num_experts for p in down)

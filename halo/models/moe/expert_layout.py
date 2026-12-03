@@ -20,15 +20,11 @@ SEPARATE_MLP_PROJECTIONS: tuple[str, str] = ("up_proj", "down_proj")
 W_GLU_PROJECTIONS: tuple[str, str, str] = ("w1", "w3", "w2")
 # The attributes a GLU EP layer holds across its fused, separate and expert-TP layouts.
 GLU_PROJECTIONS: tuple[str, ...] = ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
-# GPT-OSS adds its biases and the de-interleaved pair the grouped-GEMM and expert-TP layouts store. A root missing here
-# drops an expert weight from grad-sync registration; ordered, as the gathers iterate them.
+# GPT-OSS adds its biases and the halves its expert-TP layout stores apart. A root missing here drops an expert weight
+# from grad-sync registration; ordered, as the gathers iterate them.
 INTERLEAVED_GLU_ROOTS: tuple[str, ...] = (
     *GLU_PROJECTIONS,
     "gate_up_proj_bias",
-    "gate_proj_gmm",
-    "up_proj_gmm",
-    "gate_proj_gmm_bias",
-    "up_proj_gmm_bias",
     "gate_proj_bias",
     "up_proj_bias",
     "down_proj_bias",
@@ -48,8 +44,7 @@ class ExpertLayoutKind(enum.Enum):
     INTERLEAVED_GLU = "interleaved_glu"
 
 
-# The runtime attributes each kind has a branch for; expert TP stores the GLU halves apart under the plain names,
-# GPT-OSS's grouped GEMM under ``*_gmm``.
+# The runtime attributes each kind has a branch for; expert TP stores the GLU halves apart under the plain names.
 _RUNTIME_KEYS: dict[ExpertLayoutKind, frozenset[str]] = {
     ExpertLayoutKind.FUSED: frozenset({*HF_FUSED_EXPERT_KEYS, *GLU_PROJECTIONS}),
     ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT: frozenset(GLU_PROJECTIONS),
@@ -140,15 +135,13 @@ def to_hub_expert_tensors(
         return _per_expert_linear_weights(banks, prefix, device)
 
     if layout.kind is ExpertLayoutKind.INTERLEAVED_GLU:
-        gate = next((name for name in ("gate_proj_gmm", "gate_proj") if name in tensors), None)
-        if gate is None:
-            gate_up, gate_up_bias = tensors["gate_up_proj"], tensors.get("gate_up_proj_bias")
-        else:
-            up = gate.replace("gate", "up", 1)
-            gate_up = interleave_gate_up(tensors[gate], tensors[up])
+        if "gate_proj" in tensors:
+            gate_up = interleave_gate_up(tensors["gate_proj"], tensors["up_proj"])
             gate_up_bias = None
-            if f"{gate}_bias" in tensors:
-                gate_up_bias = interleave_gate_up(tensors[f"{gate}_bias"], tensors[f"{up}_bias"])
+            if "gate_proj_bias" in tensors:
+                gate_up_bias = interleave_gate_up(tensors["gate_proj_bias"], tensors["up_proj_bias"])
+        else:
+            gate_up, gate_up_bias = tensors["gate_up_proj"], tensors.get("gate_up_proj_bias")
         down = tensors["down_proj"]
     else:
         # Concatenating the transposed halves builds the [E, 2M, H] bank in one allocation.

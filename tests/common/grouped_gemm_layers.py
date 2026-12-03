@@ -26,7 +26,7 @@ from tests.common.models import TINY_GPTOSS_CONFIG, TINY_QWEN3_MOE_CONFIG, TINY_
 
 # Past the small tile's, so every projection outside expert TP can take either tile.
 GEMM_WIDTH = 256
-# (EP layer, HF block, its config, its fields): GptOss's de-interleaved pair with biases, Qwen3's separate halves,
+# (EP layer, HF block, its config, its fields): GptOss's interleaved pair with biases, Qwen3's separate halves,
 # Qwen3.5's fused pair.
 GEMM_FAMILIES = {
     "gpt_oss": (

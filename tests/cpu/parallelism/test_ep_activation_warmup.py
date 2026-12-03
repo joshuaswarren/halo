@@ -548,22 +548,36 @@ def _gpt_oss_stub(*, grouped_mm: bool, expert_tp_size: int) -> gpt_oss_layer.EPG
     return layer
 
 
+class _RecordedGptOssCombine:
+    """Which form of the latched combine a warm-up calls, and the operand layout it hands it."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, bool]] = []
+
+    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        self.calls.append(("halves", gate.is_contiguous() and up.is_contiguous()))
+        return gate
+
+    def interleaved(self, gate_up: torch.Tensor) -> torch.Tensor:
+        self.calls.append(("interleaved", gate_up.is_contiguous()))
+        return gate_up[..., 0::2]
+
+
 @pytest.mark.parametrize(
-    ("grouped_mm", "expert_tp_size", "contiguous_halves"),
+    ("grouped_mm", "expert_tp_size", "expected"),
     (
-        (False, 1, False),  # Per-expert loop: halves split straight out of the interleaved pair.
-        (True, 1, True),  # Grouped GEMM: de-interleaved contiguous parameters.
-        (False, 2, True),
+        (False, 1, ("interleaved", True)),  # Per-expert loop: the interleaved projection output, read in place.
+        (True, 1, ("interleaved", True)),  # Grouped GEMM: the same stored pair, one projection.
+        (False, 2, ("halves", True)),  # Expert TP: contiguous de-interleaved halves.
     ),
 )
-def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_tp_size, contiguous_halves):
-    """GptOss's paths reach the same kernel with different operands, a strided view on the loop path and
-    de-interleaved halves elsewhere."""
-    called = []
+def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_tp_size, expected):
+    """GptOss's paths reach the same kernel with different operands: the interleaved pair outside expert TP, two
+    contiguous halves under it."""
     layer = _gpt_oss_stub(grouped_mm=grouped_mm, expert_tp_size=expert_tp_size)
-    layer._gptoss_glu = lambda gate, up: called.append(gate.is_contiguous()) or gate
+    layer._gptoss_glu = _RecordedGptOssCombine()
     layer._warm_expert_activation(torch.randn(4, 2 * INTER))
-    assert called == [contiguous_halves]
+    assert layer._gptoss_glu.calls == [expected]
 
 
 if __name__ == "__main__":

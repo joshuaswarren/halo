@@ -275,13 +275,9 @@ def test_is_expert_param():
     assert _is_expert_param("model.layers.0.mlp.gate_up_proj") is True
     assert _is_expert_param("model.layers.0.mlp.down_proj") is True
 
-    # GptOss grouped-GEMM splits gate_up_proj; missing these undercounts its experts by ~2/3, inflating S-MFU ~3x.
-    assert _is_expert_param("model.layers.0.mlp.gate_proj_gmm") is True
-    assert _is_expert_param("model.layers.0.mlp.up_proj_gmm") is True
-    assert _is_expert_param("model.layers.0.mlp.gate_proj_gmm_bias") is True
-    assert _is_expert_param("model.layers.0.mlp.up_proj_gmm_bias") is True
-
     # Separate-projection experts and biases (Qwen3, Bailing, GptOss expert-TP shards)
+    assert _is_expert_param("model.layers.0.mlp.gate_proj_bias") is True
+    assert _is_expert_param("model.layers.0.mlp.up_proj_bias") is True
     assert _is_expert_param("model.layers.0.mlp.gate_proj") is True
     assert _is_expert_param("model.layers.0.mlp.up_proj") is True
     assert _is_expert_param("model.layers.0.mlp.gate_up_proj_bias") is True

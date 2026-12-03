@@ -231,11 +231,15 @@ def test_etp_storage_does_not_depend_on_the_compute_path(layout):
             assert torch.equal(grouped_state[name], upstream), f"rank {rank}: {name} is not upstream's ETP slice"
 
 
-def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
+@pytest.mark.parametrize("grouped", [True, False])
+def test_outside_etp_both_paths_train_the_hubs_interleaved_pair(grouped):
+    """One stored layout for grouped GEMM and the per-expert loop: the hub's interleaved ``gate_up_proj``, whose
+    gradient is upstream's, column for column."""
     block = _block()
     for rank in range(LAYOUTS["ep2"][0]):
-        layer = _rank_layer(block, "ep2", rank, grouped_at_build=True)
-        assert layer.expert_tp_size == 1 and hasattr(layer, "gate_proj_gmm")
+        layer = _rank_layer(block, "ep2", rank, grouped_at_build=grouped)
+        assert layer.expert_tp_size == 1
+        assert torch.equal(layer.gate_up_proj, block.experts.gate_up_proj.data[layer.expert_start : layer.expert_end])
         tokens, experts, weights = _dispatched_view(layer, padded=False, seed=20 + rank)
         cotangent = torch.randn(tokens.shape, generator=torch.Generator().manual_seed(20 + rank))
         reference_block = copy.deepcopy(block)
@@ -245,16 +249,16 @@ def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
         expected.backward(cotangent)
 
         out, token_grad, weight_grad, grads = _forward_backward(
-            layer, tokens, experts, weights, grouped=True, cotangent=cotangent
+            layer, tokens, experts, weights, grouped=grouped, cotangent=cotangent
         )
-        label = f"ep2 rank {rank}"
+        label = f"ep2 rank {rank} grouped={grouped}"
         _assert_close(out, expected.detach(), f"{label} output")
         _assert_close(token_grad, reference_tokens.grad, f"{label} token grad")
         _assert_close(weight_grad, reference_weights.grad, f"{label} routing-weight grad")
-        upstream = reference_block.experts.gate_up_proj.grad[layer.expert_start : layer.expert_end]
-        gate, up = split_interleaved_gate_up(upstream)
-        _assert_close(grads["gate_proj_gmm"], gate, f"{label} gate_proj_gmm grad")
-        _assert_close(grads["up_proj_gmm"], up, f"{label} up_proj_gmm grad")
+        local = slice(layer.expert_start, layer.expert_end)
+        for name in ("gate_up_proj", "gate_up_proj_bias", "down_proj", "down_proj_bias"):
+            upstream = getattr(reference_block.experts, name).grad[local]
+            _assert_close(grads[name], upstream, f"{label} {name} grad")
 
 
 if __name__ == "__main__":

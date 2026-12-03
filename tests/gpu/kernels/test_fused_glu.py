@@ -61,7 +61,11 @@ def test_standard_glu_matches_eager(combine, eager_fn, dtype, tol):
 PACKED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 PACKED_WIDTHS = (704, 2112, 5)
 # Bound 2.0 against inputs of scale 3 fires both clamps on every row.
-PACKED_CLAMPED = (GluCombine.clamped_silu(2.0), GluCombine.clamped_silu(2.0, clamp_activated=True))
+PACKED_CLAMPED = (
+    GluCombine.clamped_silu(2.0),
+    GluCombine.clamped_silu(2.0, clamp_activated=True),
+    GluCombine.gptoss(1.702, 2.0),
+)
 PACKED_CLAMPED_WIDTHS = (1536, 5)
 
 
@@ -85,20 +89,30 @@ def test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width)
 
 
 def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width):
-    """The packed clamped form runs the same kernel over ``[gate | up]`` read in place, so forward and gradient match
-    bit for bit; a stride off by ``M`` swaps gate and up, which the asymmetric clamps show."""
+    """The packed clamped forms run the same kernel over ``[gate | up]`` and ``[g0, u0, g1, u1, ...]`` read in place,
+    so forward and gradient match bit for bit; a stride off by ``M`` or by one column swaps gate and up, which the
+    asymmetric clamps show."""
     generator = torch.Generator(device="cuda").manual_seed(width)
     for n in (1, 333, 4099):
         base = torch.randn(n, 2 * width, generator=generator, device="cuda", dtype=dtype) * 3
         grad = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype)
-        packed_in = base.clone().requires_grad_(True)
-        packed_out = combine.packed(packed_in)
-        packed_out.backward(grad)
         gate, up = (half.contiguous().requires_grad_(True) for half in base.chunk(2, dim=-1))
         separate_out = combine(gate, up)
         separate_out.backward(grad)
-        assert torch.equal(packed_out, separate_out)
-        assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+        layouts = (
+            (combine.packed, base, torch.cat([gate.grad, up.grad], dim=-1)),
+            (
+                combine.interleaved,
+                torch.stack([gate.detach(), up.detach()], dim=-1).flatten(-2),
+                torch.stack([gate.grad, up.grad], dim=-1).flatten(-2),
+            ),
+        )
+        for call, fused, expected_grad in layouts:
+            fused_in = fused.clone().requires_grad_(True)
+            fused_out = call(fused_in)
+            fused_out.backward(grad)
+            assert torch.equal(fused_out, separate_out)
+            assert torch.equal(fused_in.grad, expected_grad)
 
 
 def test_packed_glu_keeps_leading_dims():
