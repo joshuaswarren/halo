@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Three changes, each small and self-contained. `halo/model_loading/liger/cross_entropy.py` teaches the fused-loss forward to score through a softcapped, vocabulary-truncated head (softcap to the kernel's `final_logit_softcapping`, cut on the weight rows it sees); `halo/models/families/inkling2.py` installs that forward on the Inkling-2 head classes, so a training forward with labels never materializes the `[tokens, 200058]` logits plane at all — the biggest single step-time and peak-memory lever on both rows. `halo/kernels/lowp/frozen_bank.py` lets the reentrant checkpoint's recompute hand its dequantized expert bank to its own backward, cutting one of three per-step dequantizations of every frozen NVFP4/MXFP8 bank. `halo/models/attention/inkling2_relative_flex.py` replaces the per-row flex-attention loop with one batch-aware call per layer, removing ~6,000 kernel calls per microbatch at the Mini row's largest point.
+Five changes, each small and self-contained. `halo/model_loading/liger/cross_entropy.py` teaches the fused-loss forward to score through a softcapped, vocabulary-truncated head (softcap to the kernel's `final_logit_softcapping`, cut on the weight rows it sees); `halo/models/families/inkling2.py` installs that forward on the Inkling-2 head classes, so a training forward with labels never materializes the `[tokens, 200058]` logits plane at all — the biggest single step-time and peak-memory lever on both rows. `halo/kernels/lowp/frozen_bank.py` lets the reentrant checkpoint's recompute hand its dequantized expert bank to its own backward, cutting one of three per-step dequantizations of every frozen NVFP4/MXFP8 bank. `halo/models/attention/inkling2_relative_flex.py` replaces the per-row flex-attention loop with one batch-aware call per layer, removing ~6,000 kernel calls per microbatch at the Mini row's largest point. `halo/distributed/expert_parallel/moe_layer/layer.py` launches every frozen bank's dequantize on a side stream before the dispatch all-to-all — the weights read no token — and `frozen_banks.py` hands each materialized weight to its GEMM. The same families file also expresses both block residuals' `softmax(S Qᵀ / √h) @ S` as one `scaled_dot_product_attention` call, dropping the materialized attention-weight tensor and its backward tile.
 
 ## Result
 
@@ -36,7 +36,7 @@ Liger-Kernel's fused linear cross-entropy (its `final_logit_softcapping` and wei
 
 ## Limits
 
-The fused head only pays off on forwards that score: eval and logits-returning calls keep the materialized path. The bank handoff only fires under reentrant gradient checkpointing; a non-checkpointed run dequantizes as before. Batched flex attention keeps one extra dynamo graph family (the single-row call stays its own specialization). Not yet measured on real hardware: every number in `result` waits on GPU credits.
+The fused head only pays off on forwards that score: eval and logits-returning calls keep the materialized path. The bank handoff only fires under reentrant gradient checkpointing; a non-checkpointed run dequantizes as before. Batched flex attention keeps one extra dynamo graph family (the single-row call stays its own specialization). The dequant prefetch holds a layer's materialized banks through its expert compute and is skipped in the recompute pass, which has no all-to-all to hide behind. Not yet measured on real hardware: every number in `result` waits on GPU credits.
 
 ## Acknowledgment
 
