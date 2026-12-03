@@ -87,8 +87,8 @@ def _liger_model_types(model_config) -> tuple[str | None, str | None]:
 
 
 def _resolve_applier(model_type: str | None, fallback_type: str | None) -> tuple[str | None, Callable | None]:
-    """``(model_type, applier)``: the toolkit's for either spelling, else upstream's, as an upstream wrapper applier
-    (Gemma 4's) would replace the roles the tower's spec takes over."""
+    """``(model_type, applier)``: the toolkit's for either spelling — a delegating spec (Gemma 4's) wraps upstream's
+    own applier — else upstream's, whose wrapper applier would replace the roles a tower's spec takes over."""
     for registry in _APPLIER_REGISTRIES:
         for candidate in (model_type, fallback_type):
             if candidate in registry:
@@ -464,7 +464,11 @@ def finalize_liger_after_direct_load(training_config, original_use_liger: bool, 
     re-apply over the patches."""
     if not original_use_liger:
         return
-    if fused_loss_applied(model.config):
+    # The flag makes TRL re-apply the model_type's applier on this instance, which upstream's applier type-checks:
+    # a sibling class sharing the config's model_type (a reward row's Gemma4ForSequenceClassification loads on
+    # "gemma4" too) raises there. ``skip_logits`` marks a fused forward — the only patch a re-application exists for.
+    fused_forward = "skip_logits" in inspect.signature(model.forward).parameters
+    if fused_loss_applied(model.config) and fused_forward:
         training_config.use_liger_kernel = True
         training_config.liger_kernel_config = trl_reapplication_config(
             model.config, getattr(model.config, LIGER_APPLIED_CONFIG_ATTR)

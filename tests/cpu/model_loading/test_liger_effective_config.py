@@ -14,11 +14,13 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import save_model_config
 from halo.model_loading.liger import dispatch
-from halo.model_loading.liger.applier import LigerApplier
+from halo.model_loading.liger.applier import LigerApplier, _inject_flce_chunk_mem_const
 from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -31,7 +33,9 @@ from halo.models.introspection.config_access import (
     get_config_field,
 )
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.upstream.seq_cls_heads import Gemma4ForSequenceClassification
 from tests.common.liger_appliers import liger_applier
+from tests.common.models import TINY_GEMMA4_MOE_CONFIG, TINY_GEMMA4_VISION_CONFIG
 from tests.common.prefix_lm import tiny_paligemma_config, tiny_paligemma_processor
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
 
@@ -553,7 +557,16 @@ def _training_config(user_config):
 
 
 def _model_with_applied(applied):
-    return types.SimpleNamespace(config=types.SimpleNamespace(_halo_liger_applied_config=applied))
+    """A stand-in for a model the fused-loss patch installed its forward on; ``skip_logits`` is that patch's
+    signature marker, and the finalize gate reads it."""
+
+    def fused_forward(self, *args, skip_logits=None, **kwargs):
+        return None
+
+    return types.SimpleNamespace(
+        forward=types.MethodType(fused_forward, object()),
+        config=types.SimpleNamespace(_halo_liger_applied_config=applied),
+    )
 
 
 def test_finalize_keeps_flag_for_effective_flce():
@@ -574,8 +587,13 @@ def test_finalize_turns_the_withheld_roles_off_for_trls_reapplication():
         "rms_norm": True,
         "swiglu": False,
     }
+
+    def fused_forward(self, *args, skip_logits=None, **kwargs):
+        return None
+
     model = types.SimpleNamespace(
-        config=types.SimpleNamespace(model_type="gpt_oss", text_config=None, _halo_liger_applied_config=applied)
+        forward=types.MethodType(fused_forward, object()),
+        config=types.SimpleNamespace(model_type="gpt_oss", text_config=None, _halo_liger_applied_config=applied),
     )
     training_config = _training_config(None)
     finalize_liger_after_direct_load(training_config, True, model)
@@ -605,6 +623,55 @@ def test_reapplication_runs_nothing_upstream_registers_for_a_family_the_toolkit_
     reapplied = dispatch.trl_reapplication_config(_zaya_like_config(), applied)
     _apply_liger_kernel_to_instance(model=types.SimpleNamespace(config=_zaya_like_config()), **reapplied)
     assert received == [{"rope": False, "flce": False, "rms_norm": False, "swiglu": False}]
+
+
+def test_finalize_clears_the_flag_on_a_seq_cls_sibling_of_the_fused_class():
+    """A reward row's ``Gemma4ForSequenceClassification`` loads on a ``gemma4`` config the class-level applier
+    stamped FLCE on; keeping TRL's flag would re-apply upstream's applier on the instance, which type-checks
+    it to ``Gemma4ForConditionalGeneration`` and raises. Its forward carries no ``skip_logits``."""
+    config = Gemma4Config(
+        text_config={
+            **TINY_GEMMA4_MOE_CONFIG,
+            "vocab_size_per_layer_input": TINY_GEMMA4_MOE_CONFIG["vocab_size"],
+        },
+        vision_config=dict(TINY_GEMMA4_VISION_CONFIG),
+        audio_config=None,
+    )
+    setattr(config, dispatch.LIGER_APPLIED_CONFIG_ATTR, {"fused_linear_cross_entropy": True})
+    model = Gemma4ForSequenceClassification(config)
+    training_config = _training_config(None)
+    finalize_liger_after_direct_load(training_config, True, model)
+    assert training_config.use_liger_kernel is False
+
+
+def test_the_chunk_budget_reaches_the_fused_loss_upstream_installed(monkeypatch):
+    """Upstream's ``chunk_mem_const`` default of 1 re-reads the tied weight once per vocab-sized chunk; the
+    spec's multiplier rides in through ``LigerForCausalLMLoss`` in the fused forward's own module globals, the
+    name upstream's forwards resolve at call time."""
+    spec = next(s for s in LIGER_FAMILY_SPECS if s.model_types == ("gemma4",))
+    received = {}
+
+    def upstream_loss(*args, **kwargs):
+        received.update(kwargs)
+
+    fake_globals = {
+        "__name__": "liger_kernel.transformers.model.gemma4",
+        "LigerForCausalLMLoss": upstream_loss,
+    }
+    exec(
+        "def fused(self, *args, skip_logits=None, **kwargs):\n    return LigerForCausalLMLoss(**kwargs)",
+        fake_globals,
+    )
+    forward = fake_globals["fused"]
+    monkeypatch.setattr(Gemma4ForConditionalGeneration, "forward", forward)
+
+    assert _inject_flce_chunk_mem_const(spec)
+    forward(types.SimpleNamespace())
+    assert received["chunk_mem_const"] == spec.flce_chunk_mem_const == 8
+
+    # An explicit caller value is never clobbered.
+    fake_globals["LigerForCausalLMLoss"](chunk_mem_const=2)
+    assert received["chunk_mem_const"] == 2
 
 
 def test_reapplication_hands_no_installed_upstream_applier_a_role_the_toolkit_owns():
@@ -645,7 +712,10 @@ def test_finalize_disables_flag_when_nothing_applied():
     assert training_config.use_liger_kernel is False
 
     training_config = _training_config({"fused_linear_cross_entropy": True})
-    model = types.SimpleNamespace(config=types.SimpleNamespace())
+    model = types.SimpleNamespace(
+        forward=lambda *args, **kwargs: None,
+        config=types.SimpleNamespace(),
+    )
     finalize_liger_after_direct_load(training_config, True, model)
     assert training_config.use_liger_kernel is False
 

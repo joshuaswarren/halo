@@ -134,20 +134,26 @@ def test_a_listed_wrapper_can_only_wrap_the_family_it_is_listed_under(subtests):
     """A wrapper pinned to the wrong sibling patches classes the model never instantiates and reports every kernel
     as applied."""
     # Item access: transformers' lazy mapping resolves a type on ``[]`` only, and its ``get`` answers None.
-    # A delegating spec may list a wrapper upstream registers its own applier for (gemma4): that applier patches
-    # the wrapper's forward, so there is no tower for the spec's roles to miss.
     wrappers = [
         (spec, model_type)
         for spec in LIGER_FAMILY_SPECS
         for model_type in spec.model_types
         if model_type in CONFIG_MAPPING
         and "text_config" in (getattr(CONFIG_MAPPING[model_type], "sub_configs", None) or {})
-        and not (spec.delegates_to_upstream and model_type in MODEL_TYPE_TO_APPLY_LIGER_FN)
     ]
     assert wrappers, "no listed model type is a composite wrapper"
     for spec, model_type in wrappers:
         with subtests.test(f"{spec.model_types[0]}:{model_type}"):
             tower = CONFIG_MAPPING[model_type]().text_config.model_type
+            # Only a spec making no tower claim is exempt: upstream's applier for the wrapper type patches the
+            # wrapper's own forward (gemma4), so there is no tower for its roles to miss. A spec that also
+            # names the tower (qwen3_5_moe lists qwen3_5_moe_text) is still bound by the check.
+            if (
+                spec.delegates_to_upstream
+                and model_type in MODEL_TYPE_TO_APPLY_LIGER_FN
+                and tower not in spec.model_types
+            ):
+                continue
             assert tower in spec.model_types, (
                 f"{model_type} is a composite wrapper whose default text tower is {tower!r}, outside this "
                 f"spec's {spec.model_types}; drop it and let dispatch resolve it through text_config"

@@ -130,7 +130,9 @@ and scores the loss itself, so the fused path never runs there either.
 `Gemma4ForConditionalGeneration` itself, so Halo's `gemma4` spec delegates to it and the fused loss engages on
 the wrapper — what every multimodal Gemma 4 checkpoint loads as, since `text_only_model` is refused there
 (transformers' CausalLM mapping names the wrapper class itself). FLCE is its family default: the
-`[B*S, 262144]` logits plane a 32k-token step cannot afford never materializes.
+`[B*S, 262144]` logits plane a 32k-token step cannot afford never materializes. The spec also injects
+`chunk_mem_const=8` into the fused loss — at V=262144 and upstream's default of 1, each of the kernel's 64
+chunks re-reads the 1.375 GiB tied weight; 8 is the multiplier upstream itself sets for `gpt_oss`.
 
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
@@ -389,7 +391,10 @@ The dispatch records the effective applied config on `model.config`, and
 `load_distributed_model` load, or after a direct `from_pretrained` whose config went through
 `apply_liger_kernel` (the GPU benchmarks). With FLCE applied it keeps `use_liger_kernel` on and pins
 `liger_kernel_config` to the applied dict, so TRL's re-application is an identical re-patch and its entropy
-guard knows logits are `None`; otherwise it turns the flag off.
+guard knows logits are `None`; otherwise it turns the flag off. It also drops the flag when the loaded class
+is not one the fused patch installed its forward on — `skip_logits` in the forward's signature is the marker —
+because a sibling head on the same `model_type` (the reward row's `Gemma4ForSequenceClassification` loads on
+`gemma4`) would hit upstream's applier type check and raise on re-application.
 
 HF Trainer re-applies through liger-kernel's own registry, running the applier registered for the model's
 own `model_type` alone, its defaults filling every omitted flag. Every config it re-applies (this pinned dict

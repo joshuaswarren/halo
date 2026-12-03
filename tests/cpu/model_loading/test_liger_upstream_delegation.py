@@ -338,8 +338,10 @@ for spec in [s for s in LIGER_FAMILY_SPECS if s.delegates_to_upstream]:
     for name in spec.rms_norm:
         cls = getattr(module, name)
         # A spec sharing a module with an earlier one (gemma4 after gemma4_text) finds the class already
-        # carrying the same patch; a second subclass would stack, so the toolkit leaves it.
-        applied = cls is before[name] or cls.__mro__[1] is before[name]
+        # carrying the same patch; a second subclass would stack, so the toolkit leaves it. The stock class
+        # may sit anywhere in the MRO — the identity check covers the already-patched case, the rest a fresh
+        # subclass at any depth.
+        applied = before[name] in cls.__mro__
         if getattr(cls, "_halo_liger_patched_role", None) != "rms_norm" or not applied:
             failures.append(f"{spec.model_types[0]}: {name} is not the toolkit's subclass of the stock norm")
     rebound = {n for n, fwd in forwards_before.items() if getattr(getattr(module, n), "forward", None) is not fwd}
@@ -348,6 +350,19 @@ for spec in [s for s in LIGER_FAMILY_SPECS if s.delegates_to_upstream]:
     )
     if not upstream_ran:
         failures.append(f"{spec.model_types[0]}: upstream's applier patched nothing — delegation did not run")
+    if spec.flce_chunk_mem_const:
+        # The apply ran with fused_linear_cross_entropy on, so the injected budget must sit on the loss the
+        # installed forward resolves.
+        loss = getattr(
+            importlib.import_module(f"liger_kernel.transformers.model.{spec.model_types[0]}"),
+            "LigerForCausalLMLoss",
+            None,
+        )
+        if getattr(loss, "_halo_flce_chunk_mem_const", None) != spec.flce_chunk_mem_const:
+            failures.append(
+                f"{spec.model_types[0]}: the fused loss carries no injected chunk_mem_const "
+                f"(marker={getattr(loss, '_halo_flce_chunk_mem_const', None)})"
+            )
 print("FAILURES:" + "|".join(failures))
 """
     failures = probe_findings(script, "FAILURES:")
