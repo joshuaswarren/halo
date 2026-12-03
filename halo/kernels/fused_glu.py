@@ -371,7 +371,8 @@ class GluCombine:
         """Over a fused ``[g0, u0, g1, u1, ...]`` output, GptOss's stored layout."""
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self, True)
-        return self._eager(gate_up[..., 0::2], gate_up[..., 1::2])
+        # Contiguous halves, so the eager ops and their backward never see a stride-2 operand.
+        return self._eager(gate_up[..., 0::2].contiguous(), gate_up[..., 1::2].contiguous())
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:
