@@ -91,6 +91,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                # A single parquet reads straight into a table; the builder detour pays a full arrow rewrite.
+                if builder == "parquet" and os.path.isfile(key):
+                    return Dataset.from_parquet(key)
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:
