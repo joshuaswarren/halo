@@ -11,6 +11,7 @@ from typing import Protocol
 
 import torch
 from accelerate.utils import is_peft_model
+from torch.distributed.tensor import DTensor
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
@@ -39,7 +40,7 @@ from halo.models.moe.balancing import (
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
-from halo.runtime.collectives import collective_side_stream
+from halo.runtime.collectives import all_gather_cat, collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
@@ -544,26 +545,85 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
                 forwarder.send(f"{layer_name}.{attr}", data, owned=data is not raw)
 
 
+def _shard0_batchable(data: torch.Tensor | None, group) -> bool:
+    """Whether ``data`` joins the batched all-gather: a ``Shard(0)`` DTensor on the same 1-D mesh as ``group``
+    (None selects the first batch's mesh). Equal padded shards per rank are what let one gather stand in for many."""
+    return (
+        isinstance(data, DTensor)
+        and data.device_mesh.ndim == 1
+        and len(data.placements) == 1
+        and data.placements[0].is_shard(0)
+        and (group is None or data.device_mesh.get_group() is group)
+    )
+
+
+def _shard0_full_tensors(
+    items: list[tuple[str, torch.Tensor]], group, world_size: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """The ``full_tensor()`` of every ``Shard(0)`` item in ``items`` from ONE all-gather over ``group``: FSDP2 pads a
+    shard's rows so each rank contributes the same flat block per param, and the rank-order concatenation below is
+    exactly what a per-param gather produces."""
+    locals_flat = [data.to_local().reshape(-1) for _, data in items]
+    wire = all_gather_cat(torch.cat(locals_flat), 0, group, world_size)
+    per_rank = wire.numel() // world_size
+    offset = 0
+    for name, data in items:
+        local = data.to_local()
+        n = local.numel()
+        pieces = [wire[r * per_rank + offset : r * per_rank + offset + n] for r in range(world_size)]
+        yield name, torch.cat(pieces).reshape(world_size * local.shape[0], *data.shape[1:])[: data.shape[0]]
+        offset += n
+
+
 def _send_dense_weights(
     model: torch.nn.Module,
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
 ) -> None:
-    """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
-    refuses a PEFT fold target the push did not send."""
+    """COLLECTIVE. ``Shard(0)`` params gather in one all-gather per ~WEIGHT_SYNC_CHUNK_BYTES batch instead of one
+    per param; the rest keep a serial ``full_tensor()``, and hand-sliced TP shards go through their own drain.
+    Refuses a PEFT fold target the push did not send."""
     folded: set[int] = set()
-    # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
+    # Gathered bytes buffered in the wire tensor: the batch cap keeps it inside the chunk's own footprint.
+    batch: list[tuple[str, torch.Tensor]] = []
+    batch_bytes = 0
+    batch_group = None
+
+    def flush_batch() -> None:
+        nonlocal batch_bytes, batch_group
+        if not batch:
+            return
+        for name, full in _shard0_full_tensors(batch, batch_group, batch_group.size()):
+            if forwarder is not None:
+                forwarder.send(name, full, owned=True)
+            del full
+        batch.clear()
+        batch_bytes = 0
+        batch_group = None
+
+    # Stream batch-gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
     for name, param in _dense_params(model, ep_layers):
         if id(param) in folds:
             folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        folded_data = lora_folded_data(param, folds)
+        if _shard0_batchable(folded_data, batch_group):
+            if batch_group is None:
+                batch_group = folded_data.device_mesh.get_group()
+            batch.append((name, folded_data))
+            batch_bytes += folded_data.numel() * folded_data.element_size() * batch_group.size()
+            if batch_bytes >= WEIGHT_SYNC_CHUNK_BYTES:
+                flush_batch()
+            continue
+        flush_batch()
+        data = materialize_dtensor(folded_data)
         if forwarder is not None:
             # A gathered or folded tensor was made for this push; param.data wraps the live weight, and each
             # .data read returns a new Python object, so the aliasing test is on storage.
             forwarder.send(name, data, owned=data.data_ptr() != param.data.data_ptr())
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
+    flush_batch()
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):

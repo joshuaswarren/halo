@@ -105,3 +105,104 @@ def test_dense_push_marks_only_fresh_tensors_owned(monkeypatch):
     )
     _send_dense_weights(model, {}, forwarder, {})
     assert all(kwargs["owned"] for _, _, kwargs in forwarder.sent), "a tensor made for the push was not marked owned"
+
+
+# --- batched Shard(0) gathers -------------------------------------------------------
+
+import pytest
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+
+import halo.trainers.grpo.rollout.weight_push as wp
+
+
+@pytest.fixture(scope="module")
+def mesh1():
+    dist.init_process_group("gloo", init_method="tcp://127.0.0.1:29531", world_size=1, rank=0)
+    mesh = init_device_mesh("cpu", (1,))
+    yield mesh
+    dist.destroy_process_group()
+
+
+def _dt(t: torch.Tensor, mesh) -> DTensor:
+    return DTensor.from_local(t, mesh, [Shard(0)], run_check=False)
+
+
+class _FakeDT:
+    """Just what _shard0_full_tensors reads: a local shard view and the global shape."""
+
+    def __init__(self, local: torch.Tensor, shape: torch.Size):
+        self._local = local
+        self.shape = shape
+
+    def to_local(self) -> torch.Tensor:
+        return self._local
+
+
+def test_shard0_batchable(mesh1):
+    group = mesh1.get_group()
+    dt = _dt(torch.randn(4, 3), mesh1)
+    assert wp._shard0_batchable(dt, group)
+    assert wp._shard0_batchable(dt, None)
+    assert not wp._shard0_batchable(torch.randn(4, 3), None)
+    rep = DTensor.from_local(torch.randn(4), mesh1, [torch.distributed.tensor.Replicate()], run_check=False)
+    assert not wp._shard0_batchable(rep, None)
+
+
+def test_shard0_full_tensors_trim_padding_and_keep_rank_order(monkeypatch):
+    # Simulate world=3: two rows per padded shard, five global rows — rank 2's second row is padding.
+    local = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
+    monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: torch.cat([t + 1000 * r for r in range(ws)]))
+    dt = _FakeDT(local, torch.Size([5, 3]))
+    ((name, full),) = list(wp._shard0_full_tensors([("w", dt)], None, 3))
+    assert name == "w"
+    expected = torch.cat([local, local + 1000, local + 2000])[:5]
+    assert torch.equal(full, expected), "rows must come out in group-rank order, padding trimmed"
+
+
+def _shard0_params(model, mesh, monkeypatch):
+    """Point lora_folded_data at a DTensor per param — param.data assignment would unwrap the DTensor."""
+    dts = {id(param): _dt(param.data, mesh) for param in model.parameters()}
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts[id(param)])
+    return dts
+
+
+def test_dense_push_batches_shard0_into_one_gather(mesh1, monkeypatch):
+    model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
+    dts = _shard0_params(model, mesh1, monkeypatch)
+    calls = []
+    monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: (calls.append(t.numel()), t)[1])
+    forwarder = _RecordingForwarder()
+    _send_dense_weights(model, {}, forwarder, {})
+    assert len(calls) == 1, f"{len(calls)} collects ran, expected one batched gather"
+    assert [kwargs["owned"] for _, _, kwargs in forwarder.sent] == [True] * len(forwarder.sent)
+    sent = {name: t for name, t, _ in forwarder.sent}
+    for name, param in model.named_parameters():
+        assert torch.equal(sent[name], dts[id(param)].to_local()), f"{name} changed on the wire"
+
+
+def test_dense_push_splits_batches_at_the_chunk_cap(mesh1, monkeypatch):
+    model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
+    _shard0_params(model, mesh1, monkeypatch)
+    monkeypatch.setattr(wp, "WEIGHT_SYNC_CHUNK_BYTES", 80)
+    calls = []
+    monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: (calls.append(t.numel()), t)[1])
+    forwarder = _RecordingForwarder()
+    _send_dense_weights(model, {}, forwarder, {})
+    # 80-byte cap, 4-byte floats at world 1: the 64-el weight flushes alone, then bias+weight share.
+    assert calls == [64, 72, 8], calls
+    assert len(forwarder.sent) == 4
+
+
+def test_dense_push_serial_fallback_between_batches(mesh1, monkeypatch):
+    lin, plain = nn.Linear(8, 8), nn.Linear(4, 4)
+    model = nn.Sequential(lin, plain)
+    dts = {id(lin.weight): _dt(lin.weight.data, mesh1), id(lin.bias): _dt(lin.bias.data, mesh1)}
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts.get(id(param), param.data))
+    monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: t)
+    forwarder = _RecordingForwarder()
+    _send_dense_weights(model, {}, forwarder, {})
+    names = [name for name, _, _ in forwarder.sent]
+    assert names == ["0.weight", "0.bias", "1.weight", "1.bias"], "send order must stay param order"
+    assert forwarder.sent[-1][2]["owned"] is False, "the plain param still aliases its live weight"
