@@ -41,14 +41,22 @@ def cp_global_mean(sums: torch.Tensor, counts: torch.Tensor, cp_config) -> torch
 def masked_logit_mean(logits: torch.Tensor, loss_mask: torch.Tensor, cp_config=None) -> torch.Tensor:
     """``logits[loss_mask].mean()`` without the masked copy, fp32-accumulated; an empty mask yields 0. Sequence-global
     under CP. A logged metric, computed without grad."""
+    return masked_logit_sum_mean(logits.sum(dim=-1, dtype=torch.float32), loss_mask, logits.size(-1), cp_config)
+
+
+def masked_logit_sum_mean(
+    logit_sums: torch.Tensor, loss_mask: torch.Tensor, vocab: int, cp_config=None
+) -> torch.Tensor:
+    """``masked_logit_mean`` from each position's fp32 vocab-sum, so the caller that swept the head in tiles
+    never hands down the plane; a caller with the plane passes ``logits.sum(-1)``."""
     with torch.no_grad():
         stats = torch.stack(
-            [(logits.sum(dim=-1, dtype=torch.float32) * loss_mask).sum(), loss_mask.sum(dtype=torch.float32)]
+            [(logit_sums * loss_mask).sum(dtype=torch.float32), loss_mask.sum(dtype=torch.float32)]
         )
         if cp_config is not None and cp_config.cp_size > 1:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=cp_config.process_group)
         total, tokens = stats.unbind()
-        return total / (tokens * logits.size(-1)).clamp(min=1)
+        return total / (tokens * vocab).clamp(min=1)
 
 
 def cp_quantile(values: torch.Tensor, q: float, cp_config) -> torch.Tensor | None:

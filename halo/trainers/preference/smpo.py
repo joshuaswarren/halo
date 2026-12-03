@@ -13,6 +13,7 @@
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
 import logging
+import weakref
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -37,8 +38,14 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    next_token_logprobs,
+    next_token_targets,
+    token_logprobs,
+)
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -53,6 +60,7 @@ from halo.models.segment_markers import (
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, ProjectedModel
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
@@ -65,7 +73,7 @@ from halo.trainers.preference.smpo_objective import (
     SMPOObjective,
     SMPOStepConstants,
     cp_global_mean,
-    masked_logit_mean,
+    masked_logit_sum_mean,
     metric_sums,
     metrics_from_sums,
 )
@@ -111,26 +119,27 @@ def _side_statistics(
     seq_logps: torch.Tensor,
     num_chosen: int,
     cp_config,
+    vocab: int,
     *,
     chosen: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     rejected: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    """A forward's per-side outputs from each side's ``(logits, loss_mask, per-token NLL)``."""
-    chosen_logits, chosen_mask, chosen_nll = chosen
-    rejected_logits, rejected_mask, rejected_nll = rejected
+    """A forward's per-side outputs from each side's ``(per-position logit sums, loss_mask, per-token NLL)``."""
+    chosen_sums, chosen_mask, chosen_nll = chosen
+    rejected_sums, rejected_mask, rejected_nll = rejected
     return {
         "chosen_logps": seq_logps[:num_chosen],
         "rejected_logps": seq_logps[num_chosen:],
         # Masked fp32 reductions: boolean-indexing [tokens, V] logits copies them, `.any()` syncs.
-        "mean_chosen_logits": masked_logit_mean(chosen_logits, chosen_mask, cp_config),
-        "mean_rejected_logits": masked_logit_mean(rejected_logits, rejected_mask, cp_config),
+        "mean_chosen_logits": masked_logit_sum_mean(chosen_sums, chosen_mask, vocab, cp_config),
+        "mean_rejected_logits": masked_logit_sum_mean(rejected_sums, rejected_mask, vocab, cp_config),
         # Counted off the mask, never the NLL's support: a saturated token's NLL is legitimately 0 and counts.
         "chosen_sft_loss": cp_global_mean(chosen_nll.sum(), chosen_mask.sum(), cp_config),
         "rejected_sft_loss": cp_global_mean(rejected_nll.sum(), rejected_mask.sum(), cp_config),
     }
 
 
-class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
+class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     _tag_names = ["trl", "smpo", "smooth-margin-po"]
 
     SUPPORTS_CP = True
@@ -341,13 +350,30 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             return self._forward_padding_free(model, input_ids, attention_mask, labels, num_chosen)
 
         cp_config = self.cp_config
-        logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
-
         # Under CP the logits are this rank's chunk of the sequence the full labels span.
         chunk_start = (
             cp_chunk_bounds(labels.size(1), cp_config.cp_rank, cp_config.cp_size)[0] if cp_config is not None else 0
         )
-        per_token_logps, loss_mask = next_token_logprobs(logits, labels, chunk_start)
+        if (projected := self._smpo_projected(model)) is not None:
+            bump_forward_generation()
+            hidden = projected.backbone(
+                input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
+            ).last_hidden_state
+            head = projected.head.projector()
+            targets = next_token_targets(labels, chunk_start, hidden.size(1))
+            loss_mask = targets != LABEL_IGNORE_INDEX
+            flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(hidden)]
+            flat_targets = targets.flatten().masked_fill(~loss_mask.flatten(), 0)
+            per_token_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view_as(loss_mask)
+            metric_sums = head.logit_sums(flat_inputs).view_as(loss_mask)
+            vocab = head.width
+        else:
+            logits = model(
+                input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
+            ).logits
+            per_token_logps, loss_mask = next_token_logprobs(logits, labels, chunk_start)
+            metric_sums = logits.sum(dim=-1, dtype=torch.float32)
+            vocab = logits.size(-1)
         per_token_logps = per_token_logps.masked_fill(~loss_mask, 0)
         # Pre-clip NLL for the SFT term: it anchors on the true likelihood, not the clipped one.
         per_token_nll = -per_token_logps
@@ -361,9 +387,27 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             seq_logps,
             num_chosen,
             cp_config,
-            chosen=(logits[:num_chosen], loss_mask[:num_chosen], per_token_nll[:num_chosen]),
-            rejected=(logits[num_chosen:], loss_mask[num_chosen:], per_token_nll[num_chosen:]),
+            vocab,
+            chosen=(metric_sums[:num_chosen], loss_mask[:num_chosen], per_token_nll[:num_chosen]),
+            rejected=(metric_sums[num_chosen:], loss_mask[num_chosen:], per_token_nll[num_chosen:]),
         )
+
+    def _smpo_projected(self, model: nn.Module) -> ProjectedModel | None:
+        """The backbone + output embedding the forward can score through instead of the logits plane; ``None`` where
+        the model's head or backbone does not resolve (a test stub, an adapter ``HeadProjector`` cannot reproduce), so
+        the forward keeps its logits. Resolved once per model."""
+        unwrap_model = getattr(getattr(self, "accelerator", None), "unwrap_model", None)
+        unwrapped = unwrap_model(model) if unwrap_model is not None else model
+        cache = getattr(self, "_smpo_projected_models", None)
+        if cache is None:
+            cache = self._smpo_projected_models = weakref.WeakKeyDictionary()
+        if unwrapped not in cache:
+            try:
+                cache[unwrapped] = self._resolve_projected_model(unwrapped)
+            except Exception as error:
+                logger.info(f"SMPO forward stays on the full-logits path: {error}")
+                cache[unwrapped] = None
+        return cache[unwrapped]
 
     def _load_policy(
         self,
@@ -485,14 +529,33 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         flat_labels = labels[attention_mask.bool()].unsqueeze(0)
         position_ids = flattened_document_positions(attention_mask)
 
-        flat_logits = model(
-            input_ids=flat_input_ids,
-            position_ids=position_ids,
-            use_cache=False,
-            **segment_marker_kwargs(position_ids, self._segment_markers),
-        ).logits
-
-        token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
+        if (projected := self._smpo_projected(model)) is not None:
+            bump_forward_generation()
+            flat_hidden = projected.backbone(
+                input_ids=flat_input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                **segment_marker_kwargs(position_ids, self._segment_markers),
+            ).last_hidden_state
+            head = projected.head.projector()
+            flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(flat_hidden)]
+            targets = next_token_targets(flat_labels, 0, flat_hidden.size(1))
+            full_mask = targets != LABEL_IGNORE_INDEX
+            flat_targets = targets.flatten().masked_fill(~full_mask.flatten(), 0)
+            flat_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view(1, -1)
+            flat_sums = head.logit_sums(flat_inputs).view(1, -1)
+            token_logps, loss_mask = flat_logps[:, :-1], full_mask[:, :-1]
+            shift_sums, vocab = flat_sums[0, :-1], head.width
+        else:
+            flat_logits = model(
+                input_ids=flat_input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                **segment_marker_kwargs(position_ids, self._segment_markers),
+            ).logits
+            token_logps, loss_mask = token_logprobs(flat_logits, flat_labels)
+            shift_sums = flat_logits[0, :-1].sum(dim=-1, dtype=torch.float32)
+            vocab = flat_logits.size(-1)
         # A document's first token is not predicted from inside its document.
         flat_mask = loss_mask[0] & (position_ids[0, 1:] != 0)
         flat_logps = token_logps[0].masked_fill(~flat_mask, 0)
@@ -509,14 +572,14 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
         # padding_free is refused under CP, so these means are rank-local.
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
 
-        shift_logits_flat = flat_logits[0, :-1]
         chosen_valid, rejected_valid = flat_mask & is_chosen, flat_mask & ~is_chosen
         return _side_statistics(
             seq_logps,
             num_chosen,
             None,
-            chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
-            rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
+            vocab,
+            chosen=(shift_sums, chosen_valid, flat_nll * chosen_valid),
+            rejected=(shift_sums, rejected_valid, flat_nll * rejected_valid),
         )
 
     def _get_current_margin(self) -> float:

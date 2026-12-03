@@ -14,6 +14,8 @@ from halo.data.collators.collator_rules import reject_dense_attention_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models import segment_markers
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.segment_markers import GDN_SEGMENT_AWARE_BACKENDS, SegmentMarkers, segment_markers_for
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.preference.smpo import SMPOTrainer
@@ -60,18 +62,23 @@ def _trainer(markers: SegmentMarkers) -> SMPOTrainer:
 
 
 def _padding_free_logps(model, markers: SegmentMarkers) -> tuple[torch.Tensor, set[str]]:
-    """Per-document mean log-probs from SMPO's padding-free forward, plus the kwargs the model received."""
+    """Per-document mean log-probs from SMPO's padding-free forward, plus the kwargs its forward stack received —
+    the hidden-state path enters the backbone, so both layers' hooks record."""
     received: set[str] = set()
 
     def record(_module, _args, kwargs):
         received.update(kwargs)
 
-    handle = model.register_forward_pre_hook(record, with_kwargs=True)
+    handles = [
+        module.register_forward_pre_hook(record, with_kwargs=True)
+        for module in {model, hidden_state_backbone(base_transformers_model(model))}
+    ]
     try:
         with torch.no_grad():
             out = _trainer(markers).concatenated_forward(model, preference_batch())
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
     return torch.cat([out["chosen_logps"], out["rejected_logps"]]), received
 
 
@@ -228,6 +235,33 @@ def test_padding_free_admits_a_composite_whose_decoder_runs_varlen(backend):
 def test_padding_free_refuses_a_decoder_without_a_varlen_kernel(config):
     with pytest.raises(ValueError, match="padding_free requires a varlen attention kernel"):
         _reject_dense_padding_free(config)
+
+
+def _two_path_outputs(trainer: SMPOTrainer, model) -> tuple[dict, dict]:
+    """(hidden-state forward, forced-logits forward) of one batch: the second call's cached refusal keeps its
+    plane, so the pair pins the head-projector path against the logits path it replaces."""
+    hidden = trainer.concatenated_forward(model, preference_batch())
+    assert trainer._smpo_projected(model) is not None
+    trainer._smpo_projected_models[model] = None
+    return hidden, trainer.concatenated_forward(model, preference_batch())
+
+
+@torch.no_grad()
+def test_hidden_state_scores_match_the_logits_plane():
+    """The head-projector forward must score the same batch as materializing ``[B, T, V]`` logits — every
+    ``_side_statistics`` key, padded and padding-free."""
+    model = _model("qwen3")
+    trainers = {
+        "padded": smpo_trainer(pad_token_id=PAD_ID),
+        "padding_free": _trainer(segment_markers_for(model.config)),
+    }
+    for tag, trainer in trainers.items():
+        hidden, logits = _two_path_outputs(trainer, model)
+        assert hidden.keys() == logits.keys()
+        for key in hidden:
+            torch.testing.assert_close(
+                hidden[key], logits[key], rtol=1e-4, atol=1e-5, msg=f"{tag} {key} drifted"
+            )
 
 
 if __name__ == "__main__":
