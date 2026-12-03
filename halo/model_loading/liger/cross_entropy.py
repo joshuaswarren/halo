@@ -24,6 +24,21 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 
+# Transient-logits ceiling per fused-CE row chunk, in bytes. Upstream defaults ``chunk_mem_const`` to 1, which
+# binds the transient plane to one hidden plane and shards a 200k-vocab head into ~64 row chunks of 16: those
+# skinny GEMMs leave nvjet for sm80 split-K CUTLASS. The budget keeps chunks wide enough for the fast
+# kernels while the transient plane stays a small fraction of the ``[rows, vocab]`` logits it replaces.
+_FUSED_CHUNK_BUDGET = 512 << 20
+
+
+def _flce_chunk_mem_const(vocab: int, hidden: int, rows: int, elem_bytes: int) -> int:
+    """The ``chunk_mem_const`` whose row chunks stay under the byte budget: Liger partitions ``rows`` into
+    ``ceil(vocab / (const * hidden))`` chunks of about ``budget_rows`` each."""
+    budget_rows = max(1, _FUSED_CHUNK_BUDGET // (vocab * elem_bytes))
+    budget_rows = max(1, 1 << (budget_rows.bit_length() - 1))  # Liger rounds chunk rows up to a power of 2
+    num_chunks = max(1, -(-rows // budget_rows))
+    return -(-vocab // (hidden * num_chunks))
+
 
 @functools.lru_cache(maxsize=1)
 def _default_ce():
@@ -165,6 +180,15 @@ def _fused_causal_lm_loss(
     # The kernel contracts the hidden states with the weight it is given, so a vocabulary cut trims the weight's rows
     # and a softcap reaches it as `final_logit_softcapping`; both reproduce the family's head.
     lm_head_weight, _ = transform.kept_rows(model.lm_head.weight, None)
+    kwargs.setdefault(
+        "chunk_mem_const",
+        _flce_chunk_mem_const(
+            lm_head_weight.shape[0],
+            model.lm_head.weight.shape[-1],
+            fused_hidden_states.numel() // model.lm_head.weight.shape[-1],
+            fused_hidden_states.element_size(),
+        ),
+    )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=lm_head_weight,
@@ -286,6 +310,9 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=_flce_chunk_mem_const(
+            weight.shape[0], weight.shape[1], fused_hidden.shape[0], fused_hidden.element_size()
+        ),
     )
     return result.loss, result.predicted_tokens
 

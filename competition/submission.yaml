@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Fused softcap head CE, frozen-bank dequant reuse and batched flex attention for Inkling-2 SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Inkling-2 SFT step time: score the loss through Liger's fused linear cross-entropy under the family's softcap + truncated-vocab head instead of materializing the logits plane; reuse the checkpoint recompute's dequantized expert bank in the grouped-GEMM backward; run one batched flex-attention call per layer instead of one call per batch row."
+description: "Inkling-2 SFT step time: score the loss through Liger's fused linear cross-entropy under the family's softcap + truncated-vocab head instead of materializing the logits plane, sizing its row chunks from a byte budget so the 200k-vocab head GEMMs stay wide (upstream's default shard is ~64 16-row chunks that fall to sm80 split-K on Blackwell); reuse the checkpoint recompute's dequantized expert bank in the grouped-GEMM backward; run one batched flex-attention call per layer instead of one call per batch row."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
