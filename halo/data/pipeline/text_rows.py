@@ -169,29 +169,6 @@ def _finish_text_ids(
     return {"input_ids": ids, "attention_mask": [1] if compact_mask else [1] * len(ids)}
 
 
-def build_text_row_processor(
-    tokenizer: PreTrainedTokenizer,
-    max_length: int,
-    text_field: str = "text",
-    append_eos: bool = True,
-    truncate: bool = True,
-    compact_mask: bool = False,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
-    eos_id = tokenizer.eos_token_id
-
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        return _finish_text_ids(ids, eos_id, max_length, append_eos, truncate, compact_mask)
-
-    return process_row
-
-
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -201,12 +178,20 @@ def build_text_batch_processor(
     batch_encode: bool = False,
     compact_mask: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """The ``batched=True`` form of :func:`build_text_row_processor`. ``batch_encode`` encodes the batch's valid texts
-    in one backend ``encode_batch`` call instead of one HF ``__call__`` each: identical ids at a fraction of the
-    per-call overhead. Only for backends whose ``tokenizer`` is the HF tokenizer itself — a proxy backend encodes
-    per row, as the row processor does."""
+    """Batch map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the
+    typed rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it). ``batch_encode`` encodes the batch's valid texts in one backend
+    ``encode_batch`` call instead of one HF ``__call__`` batch: identical ids at a fraction of the per-call
+    overhead. Only for backends whose ``tokenizer`` is the HF tokenizer itself — a proxy backend encodes per row —
+    and only when the backend tokenizer stores no truncation/padding of its own, which ``encode_batch`` would
+    apply silently."""
     eos_id = tokenizer.eos_token_id
     backend_tokenizer = getattr(tokenizer, "backend_tokenizer", None) if batch_encode else None
+    if backend_tokenizer is not None and (
+        backend_tokenizer.truncation is not None or backend_tokenizer.padding is not None
+    ):
+        # encode_batch honors the backend's stored truncation/padding; the row contract is untruncated input.
+        backend_tokenizer = None
 
     def process_batch(batch: dict[str, Any]) -> dict[str, Any]:
         texts = batch[text_field]
