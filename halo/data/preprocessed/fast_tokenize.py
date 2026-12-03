@@ -21,6 +21,7 @@ import tempfile
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,21 @@ _DATASET = None
 _PROCESSOR = None
 _TEXT_FIELD = None
 _SHARD_DIR = None
+
+
+def _balanced_bounds(dataset: Dataset, text_field: str, workers: int, n: int) -> list[tuple[int, int]]:
+    """Contiguous row bounds where each shard holds about the same byte volume of text.
+
+    Encode cost tracks document length, not row index, so equal-row shards leave a straggler
+    on the shard that drew the long documents. Three byte-balanced shards per worker instead:
+    the pool dispatches them dynamically, so the tail is bounded by one small shard.
+    """
+    lengths = pc.utf8_length(dataset.data.column(text_field)).to_numpy()
+    cum = np.concatenate(([0], np.cumsum(lengths.astype(np.int64))))
+    tasks = min(workers * 3, n)
+    interior = np.searchsorted(cum, np.linspace(0, cum[-1], tasks + 1)[1:-1], side="left")
+    cuts = np.unique(np.concatenate(([0], interior, [n])))
+    return [(int(cuts[i]), int(cuts[i + 1])) for i in range(len(cuts) - 1)]
 
 
 def _list_column(rows, item_type):
@@ -88,9 +104,7 @@ def text_map_operation(
             writer.write_table(empty)
         return Dataset.from_file(cache_file_name)
     workers = max(1, min(num_proc or 1, n))
-    bounds = [
-        (i * n // workers, (i + 1) * n // workers) for i in range(workers) if i * n // workers < (i + 1) * n // workers
-    ]
+    bounds = _balanced_bounds(dataset, text_field, workers, n)
     try:
         with tempfile.TemporaryDirectory(prefix="halo-fast-tok-") as shard_dir:
             global _DATASET, _PROCESSOR, _TEXT_FIELD, _SHARD_DIR
@@ -100,7 +114,7 @@ def text_map_operation(
                     shards = [_tokenize_shard(b) for b in bounds]
                 else:
                     ctx = mp.get_context("fork")
-                    with ctx.Pool(len(bounds)) as pool:
+                    with ctx.Pool(workers) as pool:
                         shards = pool.map(_tokenize_shard, bounds)
             finally:
                 _DATASET = _PROCESSOR = _TEXT_FIELD = _SHARD_DIR = None
