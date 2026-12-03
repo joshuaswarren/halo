@@ -557,14 +557,18 @@ def _shard0_batchable(data: torch.Tensor | None, group) -> bool:
     )
 
 
-def _shard0_full_tensors(
-    items: list[tuple[str, torch.Tensor]], group, world_size: int
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """The ``full_tensor()`` of every ``Shard(0)`` item in ``items`` from ONE all-gather over ``group``: FSDP2 pads a
-    shard's rows so each rank contributes the same flat block per param, and the rank-order concatenation below is
-    exactly what a per-param gather produces."""
+def _gather_wire(items: list[tuple[str, torch.Tensor]], group, world_size: int) -> torch.Tensor:
+    """The one all-gather for a ``Shard(0)`` batch: concat the evenly-padded local shards into the wire tensor.
+    Collective over ``group``, issued on the caller's current stream (the gather side stream when prefetched)."""
     locals_flat = [data.to_local().reshape(-1) for _, data in items]
-    wire = all_gather_cat(torch.cat(locals_flat), 0, group, world_size)
+    return all_gather_cat(torch.cat(locals_flat), 0, group, world_size)
+
+
+def _slice_wire(
+    items: list[tuple[str, torch.Tensor]], wire: torch.Tensor, world_size: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Rank-order slices of ``wire`` back into each param's ``full_tensor()`` shape — what a per-param gather
+    produced, out of one collective."""
     per_rank = wire.numel() // world_size
     offset = 0
     for name, data in items:
@@ -575,6 +579,13 @@ def _shard0_full_tensors(
         offset += n
 
 
+def _shard0_full_tensors(
+    items: list[tuple[str, torch.Tensor]], group, world_size: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """``_gather_wire`` + ``_slice_wire`` in one step, for callers that drain a batch in place."""
+    yield from _slice_wire(items, _gather_wire(items, group, world_size), world_size)
+
+
 def _send_dense_weights(
     model: torch.nn.Module,
     ep_layers: dict[str, EPMoELayerBase],
@@ -583,47 +594,105 @@ def _send_dense_weights(
 ) -> None:
     """COLLECTIVE. ``Shard(0)`` params gather in one all-gather per ~WEIGHT_SYNC_CHUNK_BYTES batch instead of one
     per param; the rest keep a serial ``full_tensor()``, and hand-sliced TP shards go through their own drain.
-    Refuses a PEFT fold target the push did not send."""
+    Refuses a PEFT fold target the push did not send.
+
+    Two passes: a metadata-only plan fixes batch membership and send order, then the walk keeps ONE batch's
+    all-gather in flight on a side stream — issued right after the previous batch's drain — so each gather
+    overlaps the sends and NCCL broadcast it leaves in flight. At most one in-flight wire tensor
+    (~WEIGHT_SYNC_CHUNK_BYTES) beside the one being drained."""
     folded: set[int] = set()
-    # Gathered bytes buffered in the wire tensor: the batch cap keeps it inside the chunk's own footprint.
+
+    # Plan pass: batch boundaries are a function of the param order every rank shares, so issues stay in step.
+    batches: list[tuple[list[tuple[str, torch.Tensor]], object]] = []
+    plan: list[tuple] = []
     batch: list[tuple[str, torch.Tensor]] = []
     batch_bytes = 0
     batch_group = None
 
-    def flush_batch() -> None:
+    def close_batch() -> None:
         nonlocal batch_bytes, batch_group
-        if not batch:
-            return
-        for name, full in _shard0_full_tensors(batch, batch_group, batch_group.size()):
-            if forwarder is not None:
-                forwarder.send(name, full, owned=True)
-            del full
-        batch.clear()
-        batch_bytes = 0
-        batch_group = None
+        if batch:
+            batches.append((list(batch), batch_group))
+            plan.append(("batch", len(batches) - 1))
+            batch.clear()
+            batch_bytes = 0
+            batch_group = None
 
-    # Stream batch-gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
     for name, param in _dense_params(model, ep_layers):
+        folded_data = lora_folded_data(param, folds)
         if id(param) in folds:
             folded.add(id(param))
-        folded_data = lora_folded_data(param, folds)
         if _shard0_batchable(folded_data, batch_group):
             if batch_group is None:
                 batch_group = folded_data.device_mesh.get_group()
-            batch.append((name, folded_data))
+            batch.append((name, param))
             batch_bytes += folded_data.numel() * folded_data.element_size() * batch_group.size()
             if batch_bytes >= WEIGHT_SYNC_CHUNK_BYTES:
-                flush_batch()
+                close_batch()
             continue
-        flush_batch()
-        data = materialize_dtensor(folded_data)
+        close_batch()
+        plan.append(("serial", name, param))
+    close_batch()
+
+    # Gather-prefetch: the pending entry is always the earliest undrained batch, so issue and drain orders
+    # match the plan on every rank. On CPU or a CPU-param run the gather stays in place (no stream).
+    gather_stream: torch.cuda.Stream | None = None
+    stream_checked = False
+    pending: tuple | None = None  # (items, wire, event, world_size)
+    next_issue = 0
+
+    def issue_next() -> None:
+        nonlocal gather_stream, stream_checked, pending, next_issue
+        if pending is not None or next_issue >= len(batches):
+            return
+        items_raw, group = batches[next_issue]
+        items = [(name, lora_folded_data(param, folds)) for name, param in items_raw]
+        if not stream_checked:
+            stream_checked = True
+            if items[0][1].is_cuda:
+                gather_stream = torch.cuda.Stream()
+        if gather_stream is None:
+            pending = (items, _gather_wire(items, group, group.size()), None, group.size())
+        else:
+            current = torch.cuda.current_stream()
+            gather_stream.wait_stream(current)
+            with torch.cuda.stream(gather_stream):
+                wire = _gather_wire(items, group, group.size())
+            event = torch.cuda.Event()
+            event.record(gather_stream)
+            pending = (items, wire, event, group.size())
+        next_issue += 1
+
+    def drain_pending() -> None:
+        nonlocal pending
+        items, wire, event, world_size = pending
+        pending = None
+        if event is not None:
+            current = torch.cuda.current_stream()
+            current.wait_event(event)
+            wire.record_stream(current)  # made on the gather stream, sliced on this one
+        for name, full in _slice_wire(items, wire, world_size):
+            if forwarder is not None:
+                forwarder.send(name, full, owned=True)
+            del full
+        del items, wire
+
+    issue_next()  # the first batch's gather flies while any leading serials send
+    for entry in plan:
+        if entry[0] == "batch":
+            drain_pending()
+            issue_next()
+            continue
+        _, name, param = entry
+        data = materialize_dtensor(lora_folded_data(param, folds))
         if forwarder is not None:
             # A gathered or folded tensor was made for this push; param.data wraps the live weight, and each
             # .data read returns a new Python object, so the aliasing test is on storage.
             forwarder.send(name, data, owned=data.data_ptr() != param.data.data_ptr())
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
-    flush_batch()
+    if pending is not None:
+        drain_pending()
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):
