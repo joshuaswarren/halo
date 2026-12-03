@@ -50,9 +50,7 @@ def masked_logit_sum_mean(
     """``masked_logit_mean`` from each position's fp32 vocab-sum, so the caller that swept the head in tiles
     never hands down the plane; a caller with the plane passes ``logits.sum(-1)``."""
     with torch.no_grad():
-        stats = torch.stack(
-            [(logit_sums * loss_mask).sum(dtype=torch.float32), loss_mask.sum(dtype=torch.float32)]
-        )
+        stats = torch.stack([(logit_sums * loss_mask).sum(dtype=torch.float32), loss_mask.sum(dtype=torch.float32)])
         if cp_config is not None and cp_config.cp_size > 1:
             dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=cp_config.process_group)
         total, tokens = stats.unbind()

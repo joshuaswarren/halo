@@ -29,9 +29,9 @@ from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.config_fields import resolve_expert_count, resolve_router_topk
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, reject_backbone_without_image_inputs
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.training_args_overrides import disable_trl_liger
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, reject_backbone_without_image_inputs
 from halo.trainers.preference.preference_rules import reject_policy_from_checkpoint_without_resume
 from halo.trainers.reference_logps import (
     LOGPROB_PRECISION_KEY,
@@ -106,7 +106,8 @@ class TRLPreferenceMixin(HiddenStateForwardMixin, ReferenceLogpsMixin):
     ``LIGER_DISABLE_REASON`` and ``_reference_settings``."""
 
     # Recorded in every saved reference split, so one summed at another precision is not reused on resume.
-    LOGPROB_PRECISION: ClassVar[str] = "float32"
+    # v2: the chunked head sweep replaced the logits-path sum — stored splits from before it are rescored.
+    LOGPROB_PRECISION: ClassVar[str] = "float32-v2"
     # The columns TRL's reference sweep writes, in its output order; present in a dataset, the sweep is skipped.
     REFERENCE_COLUMNS: ClassVar[tuple[str, ...]]
     LIGER_DISABLE_REASON: ClassVar[str]
@@ -149,9 +150,20 @@ class TRLPreferenceMixin(HiddenStateForwardMixin, ReferenceLogpsMixin):
     def _chunked_logps_supported(self) -> bool:
         """Whether the model's output embedding reproduces as a ``HeadProjector``. Resolution walks the
         module tree and builds a meta shell of the class — read-only, so a failure leaves the run on the
-        full-logits path rather than refusing it."""
+        full-logits path rather than refusing it. Trainer arguments that read logits the chunked path
+        never builds (``use_weighting``, ``compute_metrics``, ``preprocess_logits_for_metrics``) refuse
+        it the same way."""
+        if (
+            getattr(self.args, "use_weighting", False)
+            or getattr(self, "compute_metrics", None) is not None
+            or getattr(self, "preprocess_logits_for_metrics", None) is not None
+        ):
+            logger.info("Preference log-probs stay on the full-logits path: a configured reader needs the logits.")
+            return False
         try:
-            self._resolve_output_embedding(self.accelerator.unwrap_model(self.model))
+            unwrapped = self.accelerator.unwrap_model(self.model)
+            reject_backbone_without_image_inputs(unwrapped)
+            self._resolve_output_embedding(unwrapped)
         except Exception as error:
             logger.info(f"Preference log-probs stay on the full-logits path: {error}")
             return False
@@ -162,28 +174,41 @@ class TRLPreferenceMixin(HiddenStateForwardMixin, ReferenceLogpsMixin):
         positions, scored through the family's head — transform and head-adapter deltas included —
         without materializing the logits plane. The backbone call keeps ``output_router_logits``, and
         the aux loss the composite would compute off its ``router_logits`` is reattached so TRL's
-        ``outputs.aux_loss`` read keeps working under ``router_aux_loss_coef``."""
+        ``outputs.aux_loss`` read keeps working under ``router_aux_loss_coef``.
+
+        The sweep runs inside ``_forward_redirection``, the wrapper's forward, so FSDP2's root
+        pre-forward has gathered the sharded parameters — ``lm_head`` among them — before the head
+        reads them, and re-gathers them before the backward reaches what the sweep returned. The
+        redirection is unconditional: halo's own FSDP2 shards in place without setting accelerate's
+        ``is_fsdp_enabled``, so TRL's checks never route this call through a wrapper forward."""
         unwrapped = self.accelerator.unwrap_model(model)
+        return self._chunked_forward_redirection(
+            model, unwrapped, self._hidden_logps_and_entropies, unwrapped, model_kwargs, input_ids, completion_mask
+        )
+
+    def _hidden_logps_and_entropies(self, unwrapped, model_kwargs, input_ids, completion_mask):
+        """The redirected body of :meth:`_get_per_token_logps_and_entropies`: called from the wrapper's
+        forward, so every head read lands on gathered parameters."""
         base = base_transformers_model(unwrapped)
-        reject_backbone_without_image_inputs(unwrapped)
         backbone = hidden_state_backbone(base)
         bump_forward_generation()
         outputs = backbone(**model_kwargs)
         hidden = outputs.last_hidden_state[:, :-1]
         labels = input_ids[:, 1:]
         mask = completion_mask[:, 1:].bool()
+        head = self._resolve_output_embedding(unwrapped).projector()
+        # Every rank runs the head even on an empty mask: skipping the call on a data-dependent
+        # condition would drop the rank out of the collectives the head's DTensor reads take.
+        logps, entropies = head.logprobs(
+            [rows[mask] for rows in head.head_inputs(hidden)],
+            labels[mask],
+            1.0,
+            compute_entropy=True,
+        )
         per_token_logps = torch.zeros(mask.shape, dtype=torch.float32, device=hidden.device)
         per_token_entropies = torch.zeros(mask.shape, dtype=torch.float32, device=hidden.device)
-        if mask.any():
-            head = self._resolve_output_embedding(unwrapped).projector()
-            logps, entropies = head.logprobs(
-                [rows[mask] for rows in head.head_inputs(hidden)],
-                labels[mask],
-                1.0,
-                compute_entropy=True,
-            )
-            per_token_logps = per_token_logps.masked_scatter(mask, logps)
-            per_token_entropies = per_token_entropies.masked_scatter(mask, entropies)
+        per_token_logps = per_token_logps.masked_scatter(mask, logps)
+        per_token_entropies = per_token_entropies.masked_scatter(mask, entropies)
         self._attach_router_aux_loss(base, outputs, model_kwargs)
         return per_token_logps, per_token_entropies, outputs
 

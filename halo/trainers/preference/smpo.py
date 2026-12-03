@@ -355,22 +355,20 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             cp_chunk_bounds(labels.size(1), cp_config.cp_rank, cp_config.cp_size)[0] if cp_config is not None else 0
         )
         if (projected := self._smpo_projected(model)) is not None:
-            bump_forward_generation()
-            hidden = projected.backbone(
-                input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
-            ).last_hidden_state
-            head = projected.head.projector()
-            targets = next_token_targets(labels, chunk_start, hidden.size(1))
-            loss_mask = targets != LABEL_IGNORE_INDEX
-            flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(hidden)]
-            flat_targets = targets.flatten().masked_fill(~loss_mask.flatten(), 0)
-            per_token_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view_as(loss_mask)
-            metric_sums = head.logit_sums(flat_inputs).view_as(loss_mask)
-            vocab = head.width
+            unwrapped = self._unwrap_for_scoring(model)
+            per_token_logps, loss_mask, metric_sums, vocab = self._chunked_forward_redirection(
+                model,
+                unwrapped,
+                self._smpo_projected_scores,
+                projected,
+                input_ids,
+                attention_mask,
+                labels,
+                chunk_start,
+                vision_inputs,
+            )
         else:
-            logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
-            ).logits
+            logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs).logits
             per_token_logps, loss_mask = next_token_logprobs(logits, labels, chunk_start)
             metric_sums = logits.sum(dim=-1, dtype=torch.float32)
             vocab = logits.size(-1)
@@ -392,12 +390,59 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             rejected=(metric_sums[num_chosen:], loss_mask[num_chosen:], per_token_nll[num_chosen:]),
         )
 
+    def _unwrap_for_scoring(self, model: nn.Module) -> nn.Module:
+        unwrap_model = getattr(getattr(self, "accelerator", None), "unwrap_model", None)
+        return unwrap_model(model) if unwrap_model is not None else model
+
+    def _smpo_projected_scores(self, projected, input_ids, attention_mask, labels, chunk_start, vision_inputs):
+        """The padded-path projected body: ``(per_token_logps, loss_mask, metric_sums, vocab)`` off the
+        hidden state. Runs inside the wrapper's forward via ``_forward_redirection``, so FSDP2 has
+        gathered the root parameters — ``lm_head`` among them — before the head reads them, and
+        re-gathers them before the backward reaches what the sweep returned."""
+        bump_forward_generation()
+        hidden = projected.backbone(
+            input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
+        ).last_hidden_state
+        head = projected.head.projector()
+        targets = next_token_targets(labels, chunk_start, hidden.size(1))
+        loss_mask = targets != LABEL_IGNORE_INDEX
+        flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(hidden)]
+        flat_targets = targets.flatten().masked_fill(~loss_mask.flatten(), 0)
+        per_token_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view_as(loss_mask)
+        metric_sums = head.logit_sums(flat_inputs).view_as(loss_mask)
+        return per_token_logps, loss_mask, metric_sums, head.width
+
+    def _smpo_projected_scores_padding_free(
+        self, projected, flat_input_ids, flat_labels, position_ids, segment_markers
+    ):
+        """The padding-free projected body: ``(token_logps, loss_mask, shift_sums, vocab)`` off the flat
+        hidden state. Runs inside the wrapper's forward via ``_forward_redirection`` for the same FSDP2
+        gather reason as :meth:`_smpo_projected_scores`."""
+        bump_forward_generation()
+        flat_hidden = projected.backbone(
+            input_ids=flat_input_ids,
+            position_ids=position_ids,
+            use_cache=False,
+            **segment_marker_kwargs(position_ids, segment_markers),
+        ).last_hidden_state
+        head = projected.head.projector()
+        flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(flat_hidden)]
+        targets = next_token_targets(flat_labels, 0, flat_hidden.size(1))
+        full_mask = targets != LABEL_IGNORE_INDEX
+        flat_targets = targets.flatten().masked_fill(~full_mask.flatten(), 0)
+        flat_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view(1, -1)
+        flat_sums = head.logit_sums(flat_inputs).view(1, -1)
+        token_logps, loss_mask = flat_logps[:, :-1], full_mask[:, :-1]
+        return token_logps, loss_mask, flat_sums[0, :-1], head.width
+
     def _smpo_projected(self, model: nn.Module) -> ProjectedModel | None:
         """The backbone + output embedding the forward can score through instead of the logits plane; ``None`` where
         the model's head or backbone does not resolve (a test stub, an adapter ``HeadProjector`` cannot reproduce), so
         the forward keeps its logits. Resolved once per model."""
-        unwrap_model = getattr(getattr(self, "accelerator", None), "unwrap_model", None)
-        unwrapped = unwrap_model(model) if unwrap_model is not None else model
+        if getattr(getattr(self, "parallelism_config", None), "is_cp_mode", False):
+            # CP splits the sequence across ranks; the projected sweep stays off the Ulysses path.
+            return None
+        unwrapped = self._unwrap_for_scoring(model)
         cache = getattr(self, "_smpo_projected_models", None)
         if cache is None:
             cache = self._smpo_projected_models = weakref.WeakKeyDictionary()
@@ -530,22 +575,17 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
         position_ids = flattened_document_positions(attention_mask)
 
         if (projected := self._smpo_projected(model)) is not None:
-            bump_forward_generation()
-            flat_hidden = projected.backbone(
-                input_ids=flat_input_ids,
-                position_ids=position_ids,
-                use_cache=False,
-                **segment_marker_kwargs(position_ids, self._segment_markers),
-            ).last_hidden_state
-            head = projected.head.projector()
-            flat_inputs = [x.flatten(0, 1) for x in head.head_inputs(flat_hidden)]
-            targets = next_token_targets(flat_labels, 0, flat_hidden.size(1))
-            full_mask = targets != LABEL_IGNORE_INDEX
-            flat_targets = targets.flatten().masked_fill(~full_mask.flatten(), 0)
-            flat_logps = head.logprobs(flat_inputs, flat_targets, 1.0)[0].view(1, -1)
-            flat_sums = head.logit_sums(flat_inputs).view(1, -1)
-            token_logps, loss_mask = flat_logps[:, :-1], full_mask[:, :-1]
-            shift_sums, vocab = flat_sums[0, :-1], head.width
+            unwrapped = self._unwrap_for_scoring(model)
+            token_logps, loss_mask, shift_sums, vocab = self._chunked_forward_redirection(
+                model,
+                unwrapped,
+                self._smpo_projected_scores_padding_free,
+                projected,
+                flat_input_ids,
+                flat_labels,
+                position_ids,
+                self._segment_markers,
+            )
         else:
             flat_logits = model(
                 input_ids=flat_input_ids,
