@@ -120,8 +120,18 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _unfused_head_logits(model: nn.Module, transform, hidden_states: torch.Tensor, fp32_logits: bool) -> torch.Tensor:
+    """The family's order: the vocabulary cut precedes the fp32 cast, and rescaling runs on the cast logits."""
+    logits = model.lm_head(transform.scale_hidden(hidden_states))
+    if transform.vocab_size is not None:
+        logits = logits[..., : transform.vocab_size]
+    if fp32_logits:
+        logits = logits.float()
+    return transform.scale_logits(logits)
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict, fp32_logits: bool
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -131,6 +141,14 @@ def _fused_causal_lm_loss(
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
+    if not hidden_states.is_cuda:
+        # The kernel exists on CUDA only: a CPU forward scores the family's unfused path, the same arithmetic in
+        # eager ops, and keeps the fused contract (no logits leave the forward).
+        logits = _unfused_head_logits(model, transform, hidden_states, fp32_logits)
+        loss = model.loss_function(
+            logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
+        )
+        return loss, None
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
@@ -202,20 +220,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
-        # The fused kernel exists on CUDA only; a CPU forward scores through the family's unfused path, which is
-        # the same arithmetic in eager ops.
-        if skip_logits and kept_hidden_states.is_cuda:
+        if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, fp32_logits
             )
         else:
-            # The family's order: the vocabulary cut precedes the fp32 cast, and rescaling runs on the cast logits.
-            logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
-            if transform.vocab_size is not None:
-                logits = logits[..., : transform.vocab_size]
-            if fp32_logits:
-                logits = logits.float()
-            logits = transform.scale_logits(logits)
+            logits = _unfused_head_logits(self, transform, kept_hidden_states, fp32_logits)
             if labels is not None or shift_labels is not None:
                 loss = self.loss_function(
                     logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
