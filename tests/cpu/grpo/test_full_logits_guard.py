@@ -157,6 +157,19 @@ def test_chunked_log_probs_or_an_unbounded_width_skip_the_check(free_memory, chu
     LogprobScoringMixin._verify_full_logits_fit(_host(chunked_on=chunked_on), width)
 
 
+def test_an_auto_chunked_run_skips_the_plane_check(free_memory):
+    """A flag-off run whose head resolves to the chunked sweep never builds the plane the check would refuse; a
+    multimodal model keeps the check, since its flag-off runs stay on the plane."""
+    free_memory(1)
+    host = _host()
+    host._model_accepts_multimodal = False
+    host._chunked_head_resolves = lambda model: True
+    LogprobScoringMixin._verify_full_logits_fit(host, _WIDTH)
+    host._model_accepts_multimodal = True
+    with pytest.raises(RuntimeError, match="use_chunked_grpo_logprobs: true"):
+        LogprobScoringMixin._verify_full_logits_fit(host, _WIDTH)
+
+
 def test_a_model_without_an_output_embedding_is_refused_by_name(free_memory):
     free_memory(64 * _GIB)
     with pytest.raises(ValueError, match="get_output_embeddings"):

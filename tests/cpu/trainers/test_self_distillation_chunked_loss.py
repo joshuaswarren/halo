@@ -505,11 +505,28 @@ def test_construction_resolves_the_student_head():
     assert _constructed(model, chunked=False)._chunked_loss_modules is None
 
 
-@pytest.mark.parametrize(("chunked", "warnings"), [(False, 1), (True, 0)], ids=["full_logits", "chunked"])
-def test_construction_weighs_the_full_logits_planes(free_memory, caplog, chunked, warnings):
+def _unresolvable_student() -> nn.Module:
+    """A student whose head the chunked path cannot project — a PEFT tuner carrying a DoRA variant on lm_head —
+    so the auto-verdict fails and a flag-off run keeps the plane."""
+    torch.manual_seed(0)
+    return get_peft_model(
+        tiny_family_model(TINY_DENSE_FAMILY, overrides=TINY),
+        LoraConfig(r=4, use_dora=True, target_modules=["lm_head"]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunked", "resolvable", "warnings"),
+    [(False, False, 1), (False, True, 0), (True, True, 0)],
+    ids=["plane_kept", "auto_chunked", "chunked"],
+)
+def test_construction_weighs_the_full_logits_planes(free_memory, caplog, chunked, resolvable, warnings):
+    """A flag-off run whose heads resolve takes the chunked loss and warns of no plane; one whose heads cannot
+    resolve keeps the plane and is warned."""
     free_memory(1024)
+    model = _student(peft=True) if resolvable else _unresolvable_student()
     with caplog.at_level(logging.WARNING, logger=full_logits_memory.__name__):
-        _constructed(_student(peft=True), chunked=chunked)
+        _constructed(model, chunked=chunked)
     assert len(caplog.records) == warnings, [record.getMessage() for record in caplog.records]
 
 

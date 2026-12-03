@@ -197,6 +197,35 @@ def _online_softmax_tile(
 
 
 @torch.no_grad()
+def chunked_logit_sums(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    low_rank: Sequence[LowRankDelta] = (),
+) -> torch.Tensor:
+    """``[rows]`` fp32: each row's transformed logits summed over the kept vocabulary, swept over the same
+    sequence × vocab tiles as :func:`chunked_head_logprobs`. The ``[rows, V]`` plane never exists. Metrics
+    only — no backward."""
+    sums = torch.zeros(hidden.shape[0], device=hidden.device, dtype=torch.float32)
+    bias = _tile_bias(bias)
+    low_rank = list(low_rank)
+    with _autocast_off(hidden.device):
+        for start in range(0, hidden.shape[0], SEQ_TILE):
+            end = min(start + SEQ_TILE, hidden.shape[0])
+            hidden_chunk = _rows(hidden, start, end)
+            factors = _low_rank_factors(low_rank, start, end)
+            for vocab_start in range(0, weight.shape[0], VOCAB_TILE):
+                vocab_end = min(vocab_start + VOCAB_TILE, weight.shape[0])
+                weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
+                raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
+                sums[start:end] += _head_logits(raw, bias, vocab_start, logit_scale, softcap)[0].sum(-1)
+    return sums
+
+
+@torch.no_grad()
 def _logprobs_forward(
     hidden, weight, targets, bias, temperature, logit_scale, softcap, compute_entropy, low_rank
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

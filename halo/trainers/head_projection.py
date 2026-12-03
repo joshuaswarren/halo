@@ -12,7 +12,7 @@ from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import nn
 
-from halo.kernels.head_logprobs import LowRankDelta, chunked_head_logprobs
+from halo.kernels.head_logprobs import LowRankDelta, chunked_head_logprobs, chunked_logit_sums
 from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.dtensor import materialize_dtensor
@@ -94,6 +94,28 @@ class HeadProjector:
             logit_scale=self.transform.logit_scale,
             softcap=self.transform.softcap,
             compute_entropy=compute_entropy,
+            low_rank=[
+                LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
+                for adapter, x in zip(self.adapters, dropped, strict=True)
+            ],
+        )
+
+    def logit_sums(self, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
+        """``[rows]``: the head's transformed logits summed over the kept vocabulary, swept in tiles — the
+        mean-logits metric's per-position input, without the ``[rows, V]`` plane. Metric-only: computed
+        under ``no_grad`` by :func:`chunked_logit_sums`."""
+        scaled, *dropped = inputs
+        bias = self.bias
+        for adapter in self.adapters:
+            if adapter.lora_b_bias is not None:
+                scaled_bias = adapter.lora_b_bias * adapter.scaling
+                bias = scaled_bias if bias is None else bias + scaled_bias
+        return chunked_logit_sums(
+            scaled,
+            self.weight,
+            bias,
+            logit_scale=self.transform.logit_scale,
+            softcap=self.transform.softcap,
             low_rank=[
                 LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
                 for adapter, x in zip(self.adapters, dropped, strict=True)

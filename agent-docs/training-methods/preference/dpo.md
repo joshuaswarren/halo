@@ -47,7 +47,7 @@ The trainer sums sequence log-probs in fp32. TRL's own `selective_log_softmax` k
 
 Terms TRL takes from the logits directly keep TRL's precision: the `sft` loss type's cross-entropy, WPO's normalizer, and the `entropy`, `logits/*` and `mean_token_accuracy` metrics. Reference columns the dataset supplies keep the precision they were computed in.
 
-Every run takes the fp32 path. The trainer turns TRL's `use_liger_kernel` off at construction: the flag selects TRL's chunked log-prob path, which refuses the router aux loss and skips the family's head transform. Liger kernels applied at load are unaffected.
+Every run takes the fp32 path. When the model's output embedding resolves as a `HeadProjector` — transform and head-adapter deltas reproduced — the trainer enables TRL's chunked log-prob path after construction and scores the policy, the adapter-disabled reference and the deferred sweep off the last hidden state, so no `[B, T, V]` logits plane materializes at all. The sweep runs inside the wrapper's forward (`_forward_redirection`), which is what gathers FSDP2's sharded parameters before the head reads them and again before the backward. A model the projection cannot reproduce — or a run that configures `use_weighting`, `compute_metrics` or `preprocess_logits_for_metrics`, which all read the logits — keeps TRL's logits forward. Liger kernels applied at load are unaffected.
 
 ## Reference model
 

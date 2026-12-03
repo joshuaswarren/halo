@@ -26,7 +26,6 @@ from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
-from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import segment_markers_for
@@ -35,7 +34,7 @@ from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
-from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
+from halo.trainers.head_projection import HeadProjector
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
 logger = logging.getLogger(__name__)
@@ -218,6 +217,24 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         frozen reference or eval-mode teacher takes the same path as the student."""
         return self.args.per_device_train_batch_size if self.model.training else self.args.per_device_eval_batch_size
 
+    def _chunked_head_resolves(self, model) -> bool:
+        """Whether the chunked scorer can reproduce this model's head — the same check ``_use_chunked_grpo_logprobs``
+        gates at construction, resolved lazily so an unflagged run still leaves the logits plane. ``False`` where the
+        output embedding does not resolve (a stub, a head adapter ``HeadProjector`` cannot reproduce). Deterministic
+        per model, so every rank reaches the same verdict; cached per model."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        cache = getattr(self, "_chunked_head_resolutions", None)
+        if cache is None:
+            cache = self._chunked_head_resolutions = weakref.WeakKeyDictionary()
+        if unwrapped not in cache:
+            try:
+                self._resolve_output_embedding(unwrapped)
+                cache[unwrapped] = True
+            except Exception as error:
+                logger.info(f"GRPO log-prob scoring stays on the full-logits path: {error}")
+                cache[unwrapped] = False
+        return cache[unwrapped]
+
     def _reject_unreproducible_chunked_head(self) -> None:
         """Refuse a family, or a PEFT layer on the output embedding, the chunked sweep cannot reproduce before the first
         rollout. Pure local computation, so every rank reaches the same verdict."""
@@ -227,7 +244,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _verify_full_logits_fit(self, width: LogitsWidth | None) -> None:
         """COLLECTIVE when it runs. Refuse a full-logits loss forward that cannot fit, on every rank when one cannot;
         warn on a large share. A ``width`` of ``None`` means nothing bounds it."""
-        if self._use_chunked_grpo_logprobs or width is None or not torch.cuda.is_available():
+        if width is None or not torch.cuda.is_available():
+            return
+        auto_chunked = not getattr(self, "_model_accepts_multimodal", False) and getattr(
+            self, "_chunked_head_resolves", lambda model: False
+        )(self.model)
+        if self._use_chunked_grpo_logprobs or auto_chunked:
+            # The chunked sweep scores this run — the plane the check weighs never materializes.
             return
         head = self.accelerator.unwrap_model(self.model).get_output_embeddings()
         if head is None:
@@ -488,20 +511,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return logps, shifted_labels
 
     def _head_projector(self, unwrapped_model) -> HeadProjector:
-        """COLLECTIVE where the head's tensors are DTensors (one gather each). Called inside the redirected forward."""
-        return self._resolve_output_embedding(unwrapped_model).projector()
-
-    def _resolve_output_embedding(self, unwrapped_model) -> OutputEmbedding:
-        """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
-        ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
-        drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
-        embeddings = getattr(self, "_output_embeddings", None)
-        if embeddings is None:
-            embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
+        return super()._head_projector(unwrapped_model)
 
 
 def _tp_gathered_output_head(model) -> torch.nn.Module | None:
@@ -560,7 +570,11 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
         # route the KL's two sides through different paths.
         if batch_size is None:
             batch_size = self._scoring_batch_size()
-        chunked = self._use_chunked_grpo_logprobs
+        # The auto-resolution engages on text-only model classes only: on a multimodal config the flag alone routes,
+        # since whether a batch carries images can differ per rank and a mixed full/chunked split diverges FSDP2.
+        chunked = self._use_chunked_grpo_logprobs or (
+            not self._model_accepts_multimodal and self._chunked_head_resolves(model)
+        )
         is_multimodal = any(kwargs.get(k) is not None for k in self._MODALITY_KEYS)
         # Mixed full (image) / chunked (text) paths across ranks diverge FSDP2's collectives and deadlock
         # backward, so any multimodal batch routes all ranks to the full forward; text-only models skip this.

@@ -20,6 +20,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -143,6 +144,16 @@ def test_explicit_reference_scores_both_splits_once_instead_of_the_live_policy(t
         return original_forward(*args, **kwargs)
 
     reference.forward = observed_forward
+    backbone = hidden_state_backbone(reference)
+    backbone_forward = None
+    if backbone is not reference:
+        backbone_forward = backbone.forward
+
+        def observed_backbone_forward(*args, **kwargs):
+            reference_calls.append(1)
+            return backbone_forward(*args, **kwargs)
+
+        backbone.forward = observed_backbone_forward
     args = OfflineGRPOConfig(
         output_dir=str(tmp_path),
         kl_beta=0.2,
@@ -170,6 +181,8 @@ def test_explicit_reference_scores_both_splits_once_instead_of_the_live_policy(t
     assert not reference.training and not any(parameter.requires_grad for parameter in reference.parameters())
     for dataset in (trainer.train_dataset, trainer.eval_dataset):
         reference.forward = original_forward
+        if backbone is not reference:
+            backbone.forward = backbone_forward
         expected = _raw_model_reference(reference, dataset)
         policy.eval()
         live = _raw_model_reference(policy, dataset)
@@ -177,6 +190,8 @@ def test_explicit_reference_scores_both_splits_once_instead_of_the_live_policy(t
         for row, score in zip(dataset, expected, strict=True):
             torch.testing.assert_close(torch.tensor(row[REF_PER_TOKEN_LOGPS_COLUMN]), score, rtol=1e-6, atol=1e-6)
     reference.forward = lambda *args, **kwargs: pytest.fail("released reference was scored again")
+    if backbone is not reference:
+        backbone.forward = reference.forward
     batch = trainer.data_collator([trainer.train_dataset[index] for index in range(2)])
     assert torch.isfinite(trainer._compute_loss_inner(policy, batch))
     assert len(reference_calls) == 4

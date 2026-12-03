@@ -354,7 +354,7 @@ _TRL_MODALITY_PARAMS = tuple(
 
 def _trl_loss_forward(harness, model, ids, mask, logits_to_keep, **overrides):
     """The call TRL 1.14's ``_compute_loss`` makes on a text batch."""
-    kwargs = {name: None for name in _TRL_MODALITY_PARAMS} | {"compute_entropy": True, "compute_aux_loss": False}
+    kwargs = dict.fromkeys(_TRL_MODALITY_PARAMS) | {"compute_entropy": True, "compute_aux_loss": False}
     return harness._get_per_token_logps_and_entropies(model, ids, mask, logits_to_keep, **(kwargs | overrides))
 
 

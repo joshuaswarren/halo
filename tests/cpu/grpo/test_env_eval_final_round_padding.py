@@ -75,7 +75,7 @@ def test_every_row_the_sampler_draws_is_scored_exactly_once(num_rows, num_genera
     assert len({len(batches) for batches in drawn.values()}) == 1, "every rank must run the same rounds"
     assert _rows(drawn) > num_rows * num_generations_eval, "the final round must have been padded"
     kept = Counter(row for rows in scored.values() for row in rows)
-    assert kept == Counter({row: num_generations_eval for row in range(num_rows)})
+    assert kept == Counter(dict.fromkeys(range(num_rows), num_generations_eval))
     assert all(len(rows) % num_generations_eval == 0 for rows in scored.values()), "a group was split"
 
 

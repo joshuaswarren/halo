@@ -165,7 +165,25 @@ class DistributedSelfDistillationTrainer(
         if self.use_chunked_distillation_loss:
             reject_metrics_reading_logits(self.compute_metrics, self.preprocess_logits_for_metrics)
             self._resolve_chunked_loss_modules()
+        self._auto_chunked_loss = self.use_chunked_distillation_loss or self._auto_chunked_available()
         self._warn_if_full_logits_large()
+
+    @property
+    def _chunked_loss_active(self) -> bool:
+        """The config flag, or the auto-verdict resolved at init — the run's metrics read no evaluation logits and
+        every compared model's head resolves to a ``HeadProjector``. Setting the flag itself stays a force."""
+        return self.use_chunked_distillation_loss or getattr(self, "_auto_chunked_loss", False)
+
+    def _auto_chunked_available(self) -> bool:
+        """``True`` where a run that never asked for the chunked loss can take it. Any refusal the explicit flag
+        would raise becomes a quiet ``False`` here: the run keeps the plane."""
+        try:
+            reject_metrics_reading_logits(self.compute_metrics, self.preprocess_logits_for_metrics)
+            self._resolve_chunked_loss_modules()
+            return True
+        except Exception as error:
+            logger.info(f"Self-distillation loss stays on the full-logits path: {error}")
+            return False
 
     def _resolve_stop_token_ids(self):
         tok = resolve_tokenizer(self.processing_class)
@@ -179,7 +197,7 @@ class DistributedSelfDistillationTrainer(
         """The full-logits path holds the student's logits and their gradient, the teacher's when OPD is on and the
         reference's when its term is. The collators refuse a teacher row past ``max_length`` too, so it bounds every
         plane. Skipped on the chunked path, with no CUDA device or with no ``max_length``."""
-        if self.use_chunked_distillation_loss or not torch.cuda.is_available():
+        if getattr(self, "_chunked_loss_active", self.use_chunked_distillation_loss) or not torch.cuda.is_available():
             return
         args = self.args
         if (args.max_length or 0) <= 0:
@@ -223,7 +241,7 @@ class DistributedSelfDistillationTrainer(
 
         reuse = self._install_vision_reuse(model)
         self._vision_cache = None
-        if self.use_chunked_distillation_loss:
+        if self._chunked_loss_active:
             student_outputs = CausalLMOutputWithPast()
             sft_loss, opd_loss, ref_loss = self._projected_losses(
                 model, model_inputs, labels, teacher, real, confidence_weights, reuse
