@@ -190,12 +190,15 @@ class DeepEPDispatcher:
         *,
         owner: nn.Module,
         chunk: int | None = None,
+        ensured: bool = False,
     ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
         DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``chunk`` marks a
-        two-chunk-overlap dispatch so its recompute slot is keyed per chunk."""
+        two-chunk-overlap dispatch so its recompute slot is keyed per chunk. ``ensured`` skips the capacity
+        ensure when the caller just ran one on at least this token count (the two-chunk gate ensures the full
+        count before splitting, so the half dispatches would re-run a collective that already covers them)."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -219,7 +222,8 @@ class DeepEPDispatcher:
                 slot["handle"],
             )
             return (*replayed, slot["recv_counts"])
-        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        if not ensured:
+            self._ensure_buffer(x.shape[0], topk_idx.shape[1])
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self
         )

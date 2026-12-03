@@ -15,6 +15,8 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_QPS,
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
+    EP_TWO_CHUNK,
+    EP_TWO_CHUNK_MIN_TOKENS,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
@@ -35,6 +37,8 @@ def rank_uniform_settings() -> dict[str, object]:
     derives it from topology identically on every rank of a group."""
     return {
         "HALO_EP_CAPACITY_DEDUP": EP_CAPACITY_DEDUP,
+        "HALO_EP_TWO_CHUNK": EP_TWO_CHUNK,
+        "HALO_EP_TWO_CHUNK_MIN_TOKENS": EP_TWO_CHUNK_MIN_TOKENS,
         "HALO_DEEPEP_GPU_TIMEOUT_SECONDS": DEEPEP_GPU_TIMEOUT_S,
         "HALO_DEEPEP_NUM_SMS": DEEPEP_NUM_SMS,
         "HALO_DEEPEP_NUM_QPS": DEEPEP_NUM_QPS,
@@ -67,7 +71,9 @@ def agree_rank_uniform_env() -> None:
         rank_uniform_settings(),
         "Rank-uniform toolkit environment",
         "Every rank of the job must agree on these — the check is world-wide, because "
-        "HALO_EP_CAPACITY_DEDUP changes how many collectives a rank runs, HALO_GRAD_BUCKET_MB sets "
+        "HALO_EP_CAPACITY_DEDUP changes how many collectives a rank runs, HALO_EP_TWO_CHUNK and "
+        "HALO_EP_TWO_CHUNK_MIN_TOKENS whether a rank splits its dispatch/combine all-to-all (a rank that "
+        "splits while a peer stays serial leaves the peer's second all-to-all unmatched), HALO_GRAD_BUCKET_MB sets "
         "the chunk boundaries of the bucketed gradient reductions (EP, TP and QLoRA sweeps alike), "
         "HALO_CHECKPOINT_WRITE_THREADS whether a rank refuses a save its peers have entered, "
         "HALO_CHECKPOINT_WRITERS_PER_NODE which ranks retain which chunks of a gathered save, "

@@ -542,18 +542,24 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
             raw = _engine_loaded_buffer(layer, attr)
             data = materialize_dtensor(raw)
             if forwarder is not None:
-                forwarder.send(f"{layer_name}.{attr}", data, owned=data is not raw)
+                # `data is not raw` also answers whether materialize made a fresh tensor, but a DTensor has no
+                # data_ptr to compare — the isinstance check is the same answer spelled for both kinds.
+                forwarder.send(f"{layer_name}.{attr}", data, owned=isinstance(raw, DTensor) or data is not raw)
 
 
-def _shard0_batchable(data: torch.Tensor | None, group) -> bool:
+def _shard0_batchable(data: torch.Tensor | None, group, dtype: torch.dtype | None) -> bool:
     """Whether ``data`` joins the batched all-gather: a ``Shard(0)`` DTensor on the same 1-D mesh as ``group``
-    (None selects the first batch's mesh). Equal padded shards per rank are what let one gather stand in for many."""
+    (None selects the first batch's mesh), its dim-0 shard dividing evenly across the mesh — an uneven
+    ``to_local()`` per rank would feed the all-gather different input sizes and wedge or corrupt it — and the
+    batch's dtype, since ``torch.cat`` cannot promote mixed dtypes."""
     return (
         isinstance(data, DTensor)
         and data.device_mesh.ndim == 1
         and len(data.placements) == 1
         and data.placements[0].is_shard(0)
+        and data.shape[0] % data.device_mesh.size() == 0
         and (group is None or data.device_mesh.get_group() is group)
+        and (dtype is None or data.dtype == dtype)
     )
 
 
@@ -603,35 +609,40 @@ def _send_dense_weights(
     folded: set[int] = set()
 
     # Plan pass: batch boundaries are a function of the param order every rank shares, so issues stay in step.
-    batches: list[tuple[list[tuple[str, torch.Tensor]], object]] = []
+    # The folded data rides along so the execution walk never re-folds (a LoRA fold is real compute, and the
+    # wire must be built from the exact tensor the plan classified).
+    batches: list[tuple[list[tuple[str, torch.Tensor, torch.Tensor]], object]] = []
     plan: list[tuple] = []
-    batch: list[tuple[str, torch.Tensor]] = []
+    batch: list[tuple[str, torch.Tensor, torch.Tensor]] = []
     batch_bytes = 0
     batch_group = None
+    batch_dtype: torch.dtype | None = None
 
     def close_batch() -> None:
-        nonlocal batch_bytes, batch_group
+        nonlocal batch_bytes, batch_group, batch_dtype
         if batch:
             batches.append((list(batch), batch_group))
             plan.append(("batch", len(batches) - 1))
             batch.clear()
             batch_bytes = 0
             batch_group = None
+            batch_dtype = None
 
     for name, param in _dense_params(model, ep_layers):
         folded_data = lora_folded_data(param, folds)
         if id(param) in folds:
             folded.add(id(param))
-        if _shard0_batchable(folded_data, batch_group):
+        if _shard0_batchable(folded_data, batch_group, batch_dtype):
             if batch_group is None:
                 batch_group = folded_data.device_mesh.get_group()
-            batch.append((name, param))
-            batch_bytes += folded_data.numel() * folded_data.element_size() * batch_group.size()
+                batch_dtype = folded_data.dtype
+            batch.append((name, param, folded_data))
+            batch_bytes += folded_data.to_local().numel() * folded_data.element_size() * batch_group.size()
             if batch_bytes >= WEIGHT_SYNC_CHUNK_BYTES:
                 close_batch()
             continue
         close_batch()
-        plan.append(("serial", name, param))
+        plan.append(("serial", name, param, folded_data))
     close_batch()
 
     # Gather-prefetch: the pending entry is always the earliest undrained batch, so issue and drain orders
@@ -646,7 +657,7 @@ def _send_dense_weights(
         if pending is not None or next_issue >= len(batches):
             return
         items_raw, group = batches[next_issue]
-        items = [(name, lora_folded_data(param, folds)) for name, param in items_raw]
+        items = [(name, folded_data) for name, _, folded_data in items_raw]
         if not stream_checked:
             stream_checked = True
             if items[0][1].is_cuda:
@@ -683,12 +694,19 @@ def _send_dense_weights(
             drain_pending()
             issue_next()
             continue
-        _, name, param = entry
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        _, name, param, folded_data = entry
+        data = materialize_dtensor(folded_data)
         if forwarder is not None:
-            # A gathered or folded tensor was made for this push; param.data wraps the live weight, and each
-            # .data read returns a new Python object, so the aliasing test is on storage.
-            forwarder.send(name, data, owned=data.data_ptr() != param.data.data_ptr())
+            # Fresh tensors the push made are send-owned: a gather's full_tensor output (folded_data is a
+            # DTensor), a fold's result, or anything that no longer aliases the live weight. The data_ptr
+            # comparison stays last: it only runs when folded_data is already the param's own data, so
+            # param.data is a plain tensor there — a DTensor never reaches the call that has no data_ptr.
+            owned = (
+                isinstance(folded_data, DTensor)
+                or bool(folds and folds.get(id(param)))
+                or data.data_ptr() != param.data.data_ptr()
+            )
+            forwarder.send(name, data, owned=owned)
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
     if pending is not None:

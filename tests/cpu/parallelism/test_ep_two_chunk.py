@@ -29,8 +29,10 @@ class _RecordingDispatcher:
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         self.calls.append(("ensure", None))
 
-    def dispatch(self, x, topk_idx, topk_weights, *, owner, chunk=None):
+    def dispatch(self, x, topk_idx, topk_weights, *, owner, chunk=None, ensured=False):
         self.calls.append(("dispatch", chunk))
+        # Chunk dispatches ride the capacity ensure the split gate ran on the full token count.
+        assert ensured == (chunk is not None)
         return x, topk_idx, topk_weights, ("handle", chunk), None
 
     def combine(self, x, topk_weights, handle, *, owner, chunk=None):
@@ -50,6 +52,7 @@ def _layer(dispatcher) -> types.SimpleNamespace:
         dispatcher=dispatcher,
         _compute_experts=compute,
         _perf=lambda name: contextlib.nullcontext(),
+        _lowp=None,
     )
 
 
@@ -102,9 +105,9 @@ def test_two_chunk_dispatches_see_the_split_halves():
     layer = _layer(dispatcher)
     real_dispatch = dispatcher.dispatch
 
-    def dispatch(x, topk_idx, topk_weights, *, owner, chunk=None):
+    def dispatch(x, topk_idx, topk_weights, *, owner, chunk=None, ensured=False):
         seen.append((chunk, x.clone(), topk_weights.clone()))
-        return real_dispatch(x, topk_idx, topk_weights, owner=owner, chunk=chunk)
+        return real_dispatch(x, topk_idx, topk_weights, owner=owner, chunk=chunk, ensured=ensured)
 
     dispatcher.dispatch = dispatch
     flat = torch.arange(15, dtype=torch.float64).view(5, 3)

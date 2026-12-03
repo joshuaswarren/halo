@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
+from halo.distributed.expert_parallel.deepep.settings import EP_TWO_CHUNK, EP_TWO_CHUNK_MIN_TOKENS
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
@@ -21,8 +22,9 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -35,12 +37,12 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # Two-chunk overlap of the dispatch/combine all-to-alls with expert compute (the DeepSeek dual-batch shape):
 # each microbatch's tokens run dispatch -> experts -> combine as two halves, the second on a side stream, so
 # one half's all-to-all hides under the other's expert GEMMs. The split changes only which a2a carries which
-# tokens — every token's routed rows are computed and summed identically — so outputs and grads are
-# byte-identical. On by default; HALO_EP_TWO_CHUNK=0 restores the serial span.
-_TWO_CHUNK_ENABLED = env_flag("HALO_EP_TWO_CHUNK", True)
+# tokens — every token's routed rows are computed and summed identically — so outputs and grads agree up to
+# grouped-GEMM tiling order, not bit-for-bit. On by default; HALO_EP_TWO_CHUNK=0 restores the serial span.
+_TWO_CHUNK_ENABLED = EP_TWO_CHUNK
 # The split gate's floor on the GROUP-MINIMUM tokens/rank: below it every rank keeps the serial span, which is
-# what makes the all-to-all peers always pair.
-_TWO_CHUNK_MIN_TOKENS = env_non_negative_int("HALO_EP_TWO_CHUNK_MIN_TOKENS", 2)
+# what makes the all-to-all peers always pair. Small batches gain nothing from a second a2a pair.
+_TWO_CHUNK_MIN_TOKENS = EP_TWO_CHUNK_MIN_TOKENS
 _two_chunk_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -367,12 +369,33 @@ class EPMoELayerBase(
         """Whether this forward runs the EP span as two token chunks on parallel streams. Uniform across the
         dispatch group — a rank that splits while a peer stays serial leaves the peer's second all-to-all
         unmatched, so the gate reads the group-minimum tokens/rank that the capacity ensure's all-reduce just
-        computed, not the local count."""
+        computed, not the local count.
+
+        Inside a checkpoint the first pass writes its decision into the recompute scope's ``two_chunk`` slot
+        and the recompute replays it — deciding again would re-run ``_ensure_buffer``, a collective the
+        recompute must not enter (the dispatcher's own ensure already skips on replay). A non-reentrant
+        checkpoint's grad-enabled first pass keeps the serial span instead: its real dispatch/combine
+        autograd nodes would sit in the graph the checkpoint discards at recompute, holding DeepEP handles
+        and side-stream tensors across the whole forward — the recompute replays the same ``False`` slot."""
         if not (_TWO_CHUNK_ENABLED and flat.is_cuda) or self.dispatcher.ep_size <= 1:
             return False
-        self.dispatcher._ensure_buffer(flat.shape[0], num_topk)
-        min_tokens = self.dispatcher.group_min_tokens
-        return min_tokens is not None and min_tokens >= _TWO_CHUNK_MIN_TOKENS
+        # The lowp kernels keep quantized-weight operands in shared module-level caches; chunk B's side-stream
+        # GEMM could read a cache line chunk A's stream is still filling, so lowp layers stay serial.
+        if self._lowp is not None:
+            return False
+        scope = active_recompute_scope()
+        slot = scope.slot(self, "two_chunk") if scope is not None else None
+        if scope is not None and scope.is_recompute:
+            return slot["enabled"]
+        if scope is not None and torch.is_grad_enabled():
+            enabled = False  # non-reentrant first pass, per the docstring
+        else:
+            self.dispatcher._ensure_buffer(flat.shape[0], num_topk)
+            min_tokens = self.dispatcher.group_min_tokens
+            enabled = min_tokens is not None and min_tokens >= _TWO_CHUNK_MIN_TOKENS
+        if slot is not None:
+            slot["enabled"] = enabled
+        return enabled
 
     def _dispatch_compute_combine_two_chunk(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
@@ -406,11 +429,11 @@ class EPMoELayerBase(
 
         with self._perf("ep.dispatch"):
             recv_x_a, recv_idx_a, recv_w_a, handle_a, recv_counts_a = self.dispatcher.dispatch(
-                flat_a, experts_a, weights_a, owner=self, chunk=0
+                flat_a, experts_a, weights_a, owner=self, chunk=0, ensured=True
             )
         with ctx_b_dispatch, self._perf("ep.dispatch"):
             recv_x_b, recv_idx_b, recv_w_b, handle_b, recv_counts_b = self.dispatcher.dispatch(
-                flat_b, experts_b, weights_b, owner=self, chunk=1
+                flat_b, experts_b, weights_b, owner=self, chunk=1, ensured=True
             )
         with self._perf("ep.expert_compute"):
             output_a = self._compute_experts(recv_x_a, recv_idx_a, recv_w_a, input_dtype, recv_counts=recv_counts_a)

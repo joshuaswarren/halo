@@ -143,11 +143,44 @@ class _FakeDT:
 def test_shard0_batchable(mesh1):
     group = mesh1.get_group()
     dt = _dt(torch.randn(4, 3), mesh1)
-    assert wp._shard0_batchable(dt, group)
-    assert wp._shard0_batchable(dt, None)
-    assert not wp._shard0_batchable(torch.randn(4, 3), None)
+    assert wp._shard0_batchable(dt, group, None)
+    assert wp._shard0_batchable(dt, None, None)
+    assert wp._shard0_batchable(dt, group, torch.float32)
+    # A batch already holding another dtype refuses — torch.cat cannot promote.
+    assert not wp._shard0_batchable(dt, group, torch.float64)
+    assert not wp._shard0_batchable(torch.randn(4, 3), None, None)
     rep = DTensor.from_local(torch.randn(4), mesh1, [torch.distributed.tensor.Replicate()], run_check=False)
-    assert not wp._shard0_batchable(rep, None)
+    assert not wp._shard0_batchable(rep, None, None)
+
+
+def test_shard0_batchable_refuses_uneven_dim0():
+    # A Shard(0) whose global dim-0 does not divide by the mesh size gives ranks uneven to_local() shards —
+    # the all-gather would get different input sizes per rank. Exercised with a stub mesh since a real
+    # multi-rank mesh needs a multi-rank world.
+    class _Mesh:
+        ndim = 1
+
+        def size(self):
+            return 6
+
+        def get_group(self):
+            return None
+
+    class _DT:
+        def __init__(self, rows):
+            self.shape = torch.Size([rows, 4])
+            self.device_mesh = _Mesh()
+            self.placements = [Shard(0)]
+            self.dtype = torch.float32
+
+    # The gate checks isinstance(DTensor) first, so stub it by patching the class in.
+    real = wp.DTensor
+    try:
+        wp.DTensor = _DT
+        assert not wp._shard0_batchable(_DT(64), None, None)  # 64 % 6 != 0
+        assert wp._shard0_batchable(_DT(66), None, None)  # 66 % 6 == 0
+    finally:
+        wp.DTensor = real
 
 
 def test_shard0_full_tensors_trim_padding_and_keep_rank_order(monkeypatch):

@@ -23,7 +23,11 @@ under B's expert compute. The autograd engine replays each chunk's backward on i
 overlap covers the backward pass. Three guardrails keep it exact: the split gate reads the group-minimum
 tokens/rank that the capacity all-reduce now also carries, so every rank of a dispatch group takes or skips
 the split together and the a2a peers always pair; each chunk owns its dispatch handle and recompute slot; and
-the arena is sized on the full token count before the split, so each chunk's dispatch is inside its bound.
+the arena is sized on the full token count before the split, so each chunk's dispatch is inside its bound. The
+decision is cached in the checkpoint's recompute scope so a recompute replays it without a second capacity
+collective, and layers on the lowp expert kernels (a shared quant cache the two streams would race) plus
+non-reentrant-checkpoint first passes keep the serial span. Per-token math is unchanged; outputs and grads
+agree up to grouped-GEMM tiling order, not bit-for-bit.
 
 ## Result
 
