@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -31,6 +32,18 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+# The parameters the toolkit's fused-loss forward is written for, per causal-LM class name suffix.
+_HEAD_PARAMETERS = {
+    "ForCausalLM": (
+        "self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "labels",
+        "use_cache", "logits_to_keep", "kwargs",
+    ),
+    "ForConditionalGeneration": (
+        "self", "input_ids", "pixel_values", "image_grid_thw", "attention_mask", "position_ids", "cache",
+        "inputs_embeds", "labels", "use_cache", "logits_to_keep", "mm_encoder_outputs", "kwargs",
+    ),
+}
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -323,6 +336,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    # Inkling 2's head softcaps the logits in fp32 and cuts the padded vocabulary columns, so its Liger spec keeps
+    # the unfused head and every scored forward materializes the [tokens, unpadded_vocab] logits plane. The fused-loss
+    # forward scores through the head inside the kernel: a training forward with labels returns no logits at all.
+    for name, parameters in _HEAD_PARAMETERS.items():
+        head = getattr(modeling, f"{prefix}{name}", None)
+        if head is None:
+            continue
+        verify_upstream_parameters(head.forward, parameters, "lce_forward")
+        patch_layer_forward(head, build_lce_forward(fp32_logits=True))
 
 
 def apply_inkling2_patches() -> None:
