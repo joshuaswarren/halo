@@ -149,7 +149,7 @@ gate and run 2 (up + down).
 The GLU activation and multiply run as one fused Triton kernel wherever the family's activation allows
 ([GLM-4 → Fused SwiGLU](../models/glm4.md#fused-swiglu) lists who gets which); GPT-OSS's clamped SwiGLU
 has its own kernel (`GluCombine.gptoss`, `halo/kernels/fused_glu.py`), which reads the interleaved projection
-output in place (`GluCombine.interleaved`).
+output in place (`GluCombine.interleaved`), and so does Inkling 2's softcapped SwiGLU (`GluCombine.softcapped_silu`).
 
 > [!NOTE]
 > **Expert Tensor Parallelism**
