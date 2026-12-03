@@ -38,9 +38,9 @@ class DistributedKTOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
     REFERENCE_COLUMNS = ("ref_logps", "ref_KL_logps")
     REFERENCE_TOKEN_SETTINGS = "per_device_train_batch_size or dataset_num_proc, which pair the KL completions"
     LIGER_DISABLE_REASON = (
-        "Disabling TRL's use_liger_kernel for KTO: TRL's chunked KTO log-prob path cannot reproduce this "
-        "configuration (a router aux loss, a head transform beyond its (scale, softcap) coverage, or one of "
-        "TRL's own refusals). Liger kernels are still applied at the model level by load_distributed_model."
+        "Disabling TRL's use_liger_kernel for KTO: TRL's chunked KTO log-prob path refuses the "
+        "router aux loss. Liger kernels are still applied at the model level by "
+        "load_distributed_model."
     )
 
     def _reject_unsupported_pp_options(self, kwargs: dict) -> None:
