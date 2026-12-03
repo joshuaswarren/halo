@@ -6,6 +6,12 @@ from halo.env import env_flag, env_non_negative_int, env_positive_int
 # 0 restores the per-layer capacity all-reduce, for a model whose later MoE layers dispatch more
 # tokens than its first.
 EP_CAPACITY_DEDUP = env_flag("HALO_EP_CAPACITY_DEDUP", True)
+# 0 restores the serial dispatch -> experts -> combine span: on by default, the EP MoE layer runs it as
+# two token chunks on parallel streams so one chunk's all-to-all hides under the other's expert GEMMs.
+# A rank applies the split only when the group-MINIMUM tokens/rank meets TWO_CHUNK_MIN_TOKENS — the
+# dispatch peers always take the same path — so the gate is read on every rank, not sampled locally.
+EP_TWO_CHUNK = env_flag("HALO_EP_TWO_CHUNK", True)
+EP_TWO_CHUNK_MIN_TOKENS = env_non_negative_int("HALO_EP_TWO_CHUNK_MIN_TOKENS", 2048)
 # Device-side spin budget for the dispatch/combine NVLink barrier, in seconds (DeepEP's own default is 100). The clock
 # starts when a rank enters the barrier, so it bounds rank skew, not idle time; save paths and teardown first align
 # ranks on host-blocking collectives. Raise it only for a legitimately skewed phase that can outlast it.

@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-inkling"
+track: "opt-gpt-oss"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused softcap head CE, frozen-bank dequant reuse and batched flex attention for Inkling-2 SFT"
+title: "Integration preview: all six optimization branches stacked on the competition base"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Inkling-2 SFT step time: score the loss through Liger's fused linear cross-entropy under the family's softcap + truncated-vocab head instead of materializing the logits plane; reuse the checkpoint recompute's dequantized expert bank in the grouped-GEMM backward; run one batched flex-attention call per layer instead of one call per batch row."
+description: "Preview integration branch stacking all six hardened optimization branches on the competition base: CPU data-prep, Inkling-2 SFT (fused softcap head CE, frozen-bank dequant reuse, batched flex attention), Gemma-4 SFT, fused LoRA DPO/SMPO, Nemotron hybrid-dense SFT, and the EP overlap + weight-sync work (two-chunk DeepEP all-to-all overlap, batched double-buffered dense all-gathers). Not a submission itself — each branch submits separately."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -156,10 +156,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Devin", model: "devin/swe-2-high"}]
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "thinkingmachines/Inkling-2-Small", reference_row: "inkling2-small-sft-lora-ep4"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

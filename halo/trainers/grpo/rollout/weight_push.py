@@ -11,6 +11,7 @@ from typing import Protocol
 
 import torch
 from accelerate.utils import is_peft_model
+from torch.distributed.tensor import DTensor
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
@@ -39,7 +40,7 @@ from halo.models.moe.balancing import (
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
-from halo.runtime.collectives import collective_side_stream
+from halo.runtime.collectives import all_gather_cat, collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
 from halo.runtime.ranks import is_global_main_process
@@ -425,14 +426,15 @@ class _HubForwarder:
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
-        """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded))
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, owned: bool = False) -> None:
+        """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes.
+        ``owned`` marks one made for this push (a gather or fold result), which the client may adopt as its snapshot."""
+        self._guard.run(partial(self._forward, name, tensor, bounded, owned))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, owned: bool) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -443,11 +445,11 @@ class _HubForwarder:
             if name is None:
                 return
         if not self._conversions:
-            self._emit(name, tensor)
+            self._emit(name, tensor, owned)
             return
         renamed, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
         if claimed_by is None:
-            self._emit(renamed, tensor)
+            self._emit(renamed, tensor, owned)
             return
         self._held[name] = tensor
         if not bounded:
@@ -470,14 +472,14 @@ class _HubForwarder:
         for hub_name, hub_tensor in revert_conversions(self._model, held, self._conversions).items():
             self._emit(hub_name, hub_tensor)
 
-    def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
+    def _emit(self, hub_name: str, tensor: torch.Tensor, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            self._client.update_named_param(hub_name, tensor, owned=owned)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
-            # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            # A tensor the plan made is nobody else's; a pass-through inherits the caller's claim on ``tensor``.
+            self._client.update_named_param(sent_name, sent, owned=owned or sent is not tensor)
 
 
 def _send_ep_expert_weights(
@@ -524,7 +526,7 @@ def _send_ep_expert_weights(
             for param_name, param_data in gathered.items():
                 # Alive in ``gathered`` until the flush below, so a hub split's hold costs nothing here; Step-3.7's
                 # fused bank alone is 5.6 GiB per layer at its release shape.
-                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
+                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False, owned=True)
             # Per layer, so a hub split of these experts never outlives the next gather.
             forwarder.flush()
             del param_data  # the loop's last binding would hold one tensor through the next gather
@@ -537,9 +539,57 @@ def _send_engine_loaded_buffers(ep_layers: dict[str, EPMoELayerBase], forwarder:
     forwarder's holding."""
     for layer_name, layer in ep_layers.items():
         for attr in _engine_loaded_buffer_attrs(layer, config):
-            data = materialize_dtensor(_engine_loaded_buffer(layer, attr))
+            raw = _engine_loaded_buffer(layer, attr)
+            data = materialize_dtensor(raw)
             if forwarder is not None:
-                forwarder.send(f"{layer_name}.{attr}", data)
+                # `data is not raw` also answers whether materialize made a fresh tensor, but a DTensor has no
+                # data_ptr to compare — the isinstance check is the same answer spelled for both kinds.
+                forwarder.send(f"{layer_name}.{attr}", data, owned=isinstance(raw, DTensor) or data is not raw)
+
+
+def _shard0_batchable(data: torch.Tensor | None, group, dtype: torch.dtype | None) -> bool:
+    """Whether ``data`` joins the batched all-gather: a ``Shard(0)`` DTensor on the same 1-D mesh as ``group``
+    (None selects the first batch's mesh), its dim-0 shard dividing evenly across the mesh — an uneven
+    ``to_local()`` per rank would feed the all-gather different input sizes and wedge or corrupt it — and the
+    batch's dtype, since ``torch.cat`` cannot promote mixed dtypes."""
+    return (
+        isinstance(data, DTensor)
+        and data.device_mesh.ndim == 1
+        and len(data.placements) == 1
+        and data.placements[0].is_shard(0)
+        and data.shape[0] % data.device_mesh.size() == 0
+        and (group is None or data.device_mesh.get_group() is group)
+        and (dtype is None or data.dtype == dtype)
+    )
+
+
+def _gather_wire(items: list[tuple[str, torch.Tensor]], group, world_size: int) -> torch.Tensor:
+    """The one all-gather for a ``Shard(0)`` batch: concat the evenly-padded local shards into the wire tensor.
+    Collective over ``group``, issued on the caller's current stream (the gather side stream when prefetched)."""
+    locals_flat = [data.to_local().reshape(-1) for _, data in items]
+    return all_gather_cat(torch.cat(locals_flat), 0, group, world_size)
+
+
+def _slice_wire(
+    items: list[tuple[str, torch.Tensor]], wire: torch.Tensor, world_size: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Rank-order slices of ``wire`` back into each param's ``full_tensor()`` shape — what a per-param gather
+    produced, out of one collective."""
+    per_rank = wire.numel() // world_size
+    offset = 0
+    for name, data in items:
+        local = data.to_local()
+        n = local.numel()
+        pieces = [wire[r * per_rank + offset : r * per_rank + offset + n] for r in range(world_size)]
+        yield name, torch.cat(pieces).reshape(world_size * local.shape[0], *data.shape[1:])[: data.shape[0]]
+        offset += n
+
+
+def _shard0_full_tensors(
+    items: list[tuple[str, torch.Tensor]], group, world_size: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """``_gather_wire`` + ``_slice_wire`` in one step, for callers that drain a batch in place."""
+    yield from _slice_wire(items, _gather_wire(items, group, world_size), world_size)
 
 
 def _send_dense_weights(
@@ -548,24 +598,130 @@ def _send_dense_weights(
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
 ) -> None:
-    """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
-    refuses a PEFT fold target the push did not send."""
+    """COLLECTIVE. ``Shard(0)`` params gather in one all-gather per ~WEIGHT_SYNC_CHUNK_BYTES batch instead of one
+    per param; the rest keep a serial ``full_tensor()``, and hand-sliced TP shards go through their own drain.
+    Refuses a PEFT fold target the push did not send.
+
+    Two passes: a metadata-only plan fixes batch membership and send order, then the walk keeps ONE batch's
+    all-gather in flight on a side stream — issued right after the previous batch's drain — so each gather
+    overlaps the sends and NCCL broadcast it leaves in flight. At most one in-flight wire tensor
+    (~WEIGHT_SYNC_CHUNK_BYTES) beside the one being drained."""
     folded: set[int] = set()
-    # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
+
+    # Plan pass: batch boundaries are a function of the param order every rank shares, so issues stay in step.
+    # The plan keeps only (name, param) — a fold clone made here would be retained until every send drained,
+    # doubling a LoRA run's weight memory; lora_folded_data runs inside issue_next / the serial send so each
+    # clone frees as soon as its batch drains. Classification reads param.data: a fold preserves shape, dtype
+    # and placements, so what the gate sees is what the wire will carry.
+    batches: list[tuple[list[tuple[str, torch.Tensor]], object]] = []
+    plan: list[tuple] = []
+    batch: list[tuple[str, torch.Tensor]] = []
+    batch_bytes = 0
+    batch_group = None
+    batch_dtype: torch.dtype | None = None
+
+    def close_batch() -> None:
+        nonlocal batch_bytes, batch_group, batch_dtype
+        if batch:
+            batches.append((list(batch), batch_group))
+            plan.append(("batch", len(batches) - 1))
+            batch.clear()
+            batch_bytes = 0
+            batch_group = None
+            batch_dtype = None
+
     for name, param in _dense_params(model, ep_layers):
         if id(param) in folds:
             folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        data = param.data
+        # A param the open batch refuses closes it, then starts a new one if it is itself batchable — a
+        # dtype or mesh change is a batch boundary, not a reason to drop to a serial gather.
+        if not _shard0_batchable(data, batch_group, batch_dtype):
+            close_batch()
+        if _shard0_batchable(data, batch_group, batch_dtype):
+            if batch_group is None:
+                batch_group = data.device_mesh.get_group()
+                batch_dtype = data.dtype
+            batch.append((name, param))
+            batch_bytes += data.to_local().numel() * data.element_size() * batch_group.size()
+            if batch_bytes >= WEIGHT_SYNC_CHUNK_BYTES:
+                close_batch()
+        else:
+            plan.append(("serial", name, param))
+    close_batch()
+
+    # Gather-prefetch: the pending entry is always the earliest undrained batch, so issue and drain orders
+    # match the plan on every rank. On CPU or a CPU-param run the gather stays in place (no stream).
+    gather_stream: torch.cuda.Stream | None = None
+    stream_checked = False
+    pending: tuple | None = None  # (items, wire, event, world_size)
+    next_issue = 0
+
+    def issue_next() -> None:
+        nonlocal gather_stream, stream_checked, pending, next_issue
+        if pending is not None or next_issue >= len(batches):
+            return
+        items_raw, group = batches[next_issue]
+        items = [(name, lora_folded_data(param, folds)) for name, param in items_raw]
+        if not stream_checked:
+            stream_checked = True
+            if items[0][1].is_cuda:
+                gather_stream = torch.cuda.Stream()
+        if gather_stream is None:
+            pending = (items, _gather_wire(items, group, group.size()), None, group.size())
+        else:
+            current = torch.cuda.current_stream()
+            gather_stream.wait_stream(current)
+            with torch.cuda.stream(gather_stream):
+                wire = _gather_wire(items, group, group.size())
+            event = torch.cuda.Event()
+            event.record(gather_stream)
+            pending = (items, wire, event, group.size())
+        next_issue += 1
+
+    def drain_pending() -> None:
+        nonlocal pending
+        items, wire, event, world_size = pending
+        pending = None
+        if event is not None:
+            current = torch.cuda.current_stream()
+            current.wait_event(event)
+            wire.record_stream(current)  # made on the gather stream, sliced on this one
+        for name, full in _slice_wire(items, wire, world_size):
+            if forwarder is not None:
+                forwarder.send(name, full, owned=True)
+            del full
+        del items, wire
+
+    issue_next()  # the first batch's gather flies while any leading serials send
+    for entry in plan:
+        if entry[0] == "batch":
+            drain_pending()
+            issue_next()
+            continue
+        _, name, param = entry
+        folded_data = lora_folded_data(param, folds)
+        data = materialize_dtensor(folded_data)
         if forwarder is not None:
-            # An unfolded param aliases the live weight; the client snapshots it, so no clone.
-            forwarder.send(name, data)
+            # Fresh tensors the push made are send-owned: a gather's full_tensor output (folded_data is a
+            # DTensor), a fold's result, or anything that no longer aliases the live weight. The data_ptr
+            # comparison stays last: it only runs when folded_data is already the param's own data, so
+            # param.data is a plain tensor there — a DTensor never reaches the call that has no data_ptr.
+            owned = (
+                isinstance(folded_data, DTensor)
+                or bool(folds and folds.get(id(param)))
+                or data.data_ptr() != param.data.data_ptr()
+            )
+            forwarder.send(name, data, owned=owned)
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
+    if pending is not None:
+        drain_pending()
     _reject_unpushed_folds(model, folds, folded)
 
     for name, full_tensor in iter_hand_sliced_full(model):
         if forwarder is not None:
-            forwarder.send(name, full_tensor)
+            forwarder.send(name, full_tensor, owned=True)
     if forwarder is not None:
         forwarder.flush()
 

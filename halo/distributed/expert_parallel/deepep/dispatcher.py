@@ -175,11 +175,30 @@ class DeepEPDispatcher:
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
-    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
+    @property
+    def group_min_tokens(self) -> int | None:
+        """Fewest tokens/rank across the dispatch group at the most recent capacity ensure; ``None`` until one runs
+        (and always on the legacy backend). A group-uniform value: a split-path gate decided on it is decided
+        identically on every rank, which an all-to-all pair requires."""
+        return getattr(self.backend, "_group_min_tokens", None)
+
+    def dispatch(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        owner: nn.Module,
+        chunk: int | None = None,
+        ensured: bool = False,
+    ):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
         scope the original pass caches its results under ``owner`` and the recompute replays them, since a second
-        DeepEP dispatch invalidates the original backward's handle and corrupts every gradient."""
+        DeepEP dispatch invalidates the original backward's handle and corrupts every gradient. ``chunk`` marks a
+        two-chunk-overlap dispatch so its recompute slot is keyed per chunk. ``ensured`` skips the capacity
+        ensure when the caller just ran one on at least this token count (the two-chunk gate ensures the full
+        count before splitting, so the half dispatches would re-run a collective that already covers them)."""
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
@@ -190,7 +209,7 @@ class DeepEPDispatcher:
                 f"(TRL's disable_gradient_checkpointing context manager re-installs a bare "
                 f"checkpoint on exit). A second DeepEP dispatch here corrupts every gradient."
             )
-        slot = scope.slot(owner, "dispatch") if scope is not None else None
+        slot = scope.slot(owner, "dispatch" if chunk is None else f"dispatch.{chunk}") if scope is not None else None
         if scope is not None and scope.is_recompute:
             replayed = ReplayDispatchFunction.apply(
                 x,
@@ -203,7 +222,8 @@ class DeepEPDispatcher:
                 slot["handle"],
             )
             return (*replayed, slot["recv_counts"])
-        self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+        if not ensured:
+            self._ensure_buffer(x.shape[0], topk_idx.shape[1])
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self
         )
@@ -228,7 +248,13 @@ class DeepEPDispatcher:
             self._live = True
 
     def combine(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        owner: nn.Module,
+        chunk: int | None = None,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
         ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
@@ -237,7 +263,7 @@ class DeepEPDispatcher:
         scope = active_recompute_scope()
         if scope is None:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot = scope.slot(owner, "combine")
+        slot = scope.slot(owner, "combine" if chunk is None else f"combine.{chunk}")
         if scope.is_recompute:
             return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)

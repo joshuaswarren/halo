@@ -5,41 +5,60 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: opt-inkling
-- Model: thinkingmachines/Inkling-2-Small
+- Track: opt-gpt-oss
+- Model: openai/gpt-oss-20b
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): inkling2-small-sft-lora-ep4
-- Best-use tracks: none
+- Reference row (optimization tracks): gpt-oss-20b-sft-ep8
+- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: @joshuaswarren
-- Branch of the public fork that holds the final code: opt-inkling
+- Branch of the public fork that holds the final code: opt-stack-preview
 
 ## What changed and why
 
-Four changes, each small and self-contained. `halo/model_loading/liger/cross_entropy.py` teaches the fused-loss forward to score through a softcapped, vocabulary-truncated head (softcap to the kernel's `final_logit_softcapping`, cut on the weight rows it sees), and the Inkling-2 `LigerFamilySpec`s in `halo/model_loading/liger/family_specs.py` declare it — `causal_lm`, `fp32_logits`, `flce_default` — so `use_liger_kernel` installs the fused head and a training forward with labels never materializes the `[tokens, 200058]` logits plane at all, the biggest single step-time and peak-memory lever on both rows; a PEFT-wrapped `lm_head` refuses the fused path rather than silently drop the adapter's delta. `halo/kernels/lowp/frozen_bank.py` lets the caller stash the dequantized bank on a reentrant checkpoint's recompute ctx — the EP layer hands over `down_proj` only, the bank whose stash frees soonest — cutting one of three per-step dequantizations of the smaller frozen NVFP4/MXFP8 bank. `halo/models/attention/inkling2_relative_flex.py` replaces the per-row flex-attention loop with one batch-aware call per layer, removing ~6,000 kernel calls per microbatch at the Mini row's largest point. `halo/distributed/expert_parallel/moe_layer/layer.py` launches the `gate_up` bank's dequantize on a side stream before the dispatch all-to-all — the weight reads no token — and `frozen_banks.py` hands each materialized weight to its GEMM, every consuming stream syncing on the side stream once.
+Preview integration branch: all six hardened optimization branches stacked on the competition base, so a
+single checkout carries every optimization for sweep measurement. Not a submission itself — each branch
+submits separately. The stack:
+
+- **CPU data-prep** (opt-cpu-prep): batch-level text processing off the per-sample path.
+- **Inkling-2 SFT** (opt-inkling): softcap/truncated-vocab scoring through Liger's fused linear
+  cross-entropy, frozen-bank dequant reuse under checkpoint recompute, one batched flex-attention call per
+  layer, and the ``gate_up`` bank dequantized on a side stream beside the dispatch all-to-all.
+- **Gemma-4 SFT** (opt-gemma): Liger family-spec coverage for the A4B hybrid.
+- **Fused LoRA DPO/SMPO** (opt-lora-fused): chunked preference logps and self-distillation loss paths.
+- **Nemotron hybrid-dense SFT** (opt-hybrid-dense): hybrid dense/MoE family support.
+- **EP overlap + weight-sync** (opt-ep-overlap): the MoE dispatch/combine span runs as two token chunks on
+  a per-device side stream so each chunk's all-to-all hides under the other's expert GEMMs, gated on the
+  group-minimum tokens/rank the capacity all-reduce carries; and the dense weight push batches ``Shard(0)``
+  params into one ``all_gather`` per ~1 GiB with the next batch's gather in flight on a side stream while
+  the previous drains.
+
+The seam between the Inkling-2 frozen-bank prefetch and the two-chunk overlap resolves through the
+per-stream-ID sync in ``frozen_banks.py``: whichever stream runs the expert GEMMs — main or the two-chunk
+side stream — waits on the prefetch stream once, so a chunked layer still gets its bank overlap.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Not measured yet: the stack is queued for the reference rows' ``compare.py measure`` once GPU access is
+available.
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 32768x1
+# the one command from run.command in submission.yaml
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
 ## What it builds on
 
-Liger-Kernel's fused linear cross-entropy (its `final_logit_softcapping` and weight contraction), already a Halo dependency; nothing else.
+Liger-Kernel's fused linear cross-entropy, already a Halo dependency; nothing else.
 
 ## Limits
 
-The fused head engages under `use_liger_kernel` and only pays off on forwards that score: eval and logits-returning calls keep the materialized path. The bank handoff only fires under reentrant gradient checkpointing and only for the `down_proj` bank; `gate_up`'s dequantize repeats in backward as before. Batched flex attention keeps one extra dynamo graph family (the single-row call stays its own specialization). The dequant prefetch covers `gate_up` alone, holds a layer's materialized bank through its expert compute, and is skipped in the recompute pass, which has no all-to-all to hide behind. Not yet measured on real hardware: every number in `result` waits on GPU credits.
+Every optimization keeps its own gates and fallbacks from its branch; none is measured on hardware yet.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: @joshuaswarren, 2026-12-02
+- Rules read and accepted by: @joshuaswarren, 2026-12-03

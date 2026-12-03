@@ -275,6 +275,8 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        # Fewest tokens/rank across the dispatch group at the last capacity resolve, ``None`` until the first one.
+        self._group_min_tokens: int | None = None
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -312,22 +314,28 @@ class _ElasticBackend(DeepEPBackend):
         gid = id(d.dispatch_group)
         cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
+            cached_cap, self._group_min_tokens = cached
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
-            if num_tokens > cached:
+            if num_tokens > cached_cap:
                 raise RuntimeError(
                     f"EP capacity dedup: a MoE layer dispatched {num_tokens} tokens/rank, over the "
-                    f"capacity {cached} cached at forward generation {capacity_scope.generation}. Either this "
+                    f"capacity {cached_cap} cached at forward generation {capacity_scope.generation}. Either this "
                     f"model's later MoE layers dispatch more tokens than its first, or this forward "
                     f"never opened a capacity scope of its own (see bump_forward_generation). Set "
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
-            return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+            return cached_cap
+        # One all-reduce carries both group bounds: max sizes the arena, min gates group-uniform
+        # decisions like the two-chunk overlap (a rank that splits while a peer does not deadlocks the
+        # peer's second all-to-all, so the gate must read a group-wide value, never the local count).
+        cap = torch.tensor([num_tokens, -num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        max_tokens, neg_min_tokens = cap.tolist()
+        self._group_min_tokens = -neg_min_tokens
+        needed = ep_dispatch_capacity(max_tokens)
         if EP_CAPACITY_DEDUP:
-            capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
+            capacity_scope.store(d.dispatch_group, gid, num_topk, needed, self._group_min_tokens)
         return needed
 
     def _resolve_num_sms(self, num_topk: int) -> int:
