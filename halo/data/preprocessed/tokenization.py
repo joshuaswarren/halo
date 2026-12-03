@@ -186,6 +186,7 @@ def _row_processor(
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
             batch_encode=config.tokenizer_backend == "hf",
+            compact_mask=bool(config.pack_sequences),
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,

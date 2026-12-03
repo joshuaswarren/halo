@@ -153,7 +153,7 @@ def build_chat_row_processor(
 
 
 def _finish_text_ids(
-    ids: list[int], eos_id: int | None, max_length: int, append_eos: bool, truncate: bool
+    ids: list[int], eos_id: int | None, max_length: int, append_eos: bool, truncate: bool, compact_mask: bool
 ) -> dict[str, Any]:
     """One raw-text document's output row: the trailing EOS, capped so it survives ``truncate``."""
     add_eos = append_eos and eos_id is not None
@@ -164,7 +164,9 @@ def _finish_text_ids(
             ids = ids[:cap]
     if add_eos:
         ids = ids + [eos_id]
-    return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    # A packed artifact drops attention_mask before packing, so a one-element [1] marker (truthy for
+    # is_valid_example, still a list<int64> column) replaces a full-length mask that is only serialized then deleted.
+    return {"input_ids": ids, "attention_mask": [1] if compact_mask else [1] * len(ids)}
 
 
 def build_text_row_processor(
@@ -173,6 +175,7 @@ def build_text_row_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    compact_mask: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
@@ -184,7 +187,7 @@ def build_text_row_processor(
         if not isinstance(text, str) or not text:
             return build_rejection_row()
         ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        return _finish_text_ids(ids, eos_id, max_length, append_eos, truncate)
+        return _finish_text_ids(ids, eos_id, max_length, append_eos, truncate, compact_mask)
 
     return process_row
 
@@ -196,6 +199,7 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
     batch_encode: bool = False,
+    compact_mask: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """The ``batched=True`` form of :func:`build_text_row_processor`. ``batch_encode`` encodes the batch's valid texts
     in one backend ``encode_batch`` call instead of one HF ``__call__`` each: identical ids at a fraction of the
@@ -219,7 +223,7 @@ def build_text_batch_processor(
         rejection = build_rejection_row()
         for i in range(len(texts)):
             row = (
-                _finish_text_ids(ids_by_row[i], eos_id, max_length, append_eos, truncate)
+                _finish_text_ids(ids_by_row[i], eos_id, max_length, append_eos, truncate, compact_mask)
                 if i in ids_by_row
                 else rejection
             )
