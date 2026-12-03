@@ -105,13 +105,12 @@ def text_map_operation(
             finally:
                 _DATASET = _PROCESSOR = _TEXT_FIELD = _SHARD_DIR = None
             shards.sort()
-            with pa.ipc.new_stream(
-                cache_file_name,
-                pa.ipc.open_stream(shards[0][0]).schema,
-            ) as writer:
+            tmp_name = cache_file_name + ".tmp"
+            with pa.ipc.new_stream(tmp_name, pa.ipc.open_stream(shards[0][0]).schema) as writer:
                 for path, _ in shards:
                     with pa.ipc.open_stream(path) as reader:
                         writer.write_table(reader.read_all())
+            os.replace(tmp_name, cache_file_name)  # a partial cache file can never be read back
         return Dataset.from_file(cache_file_name)
     except Exception:
         # Any fast-path surprise falls back to the plain datasets.map the collective would have run.
