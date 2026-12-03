@@ -339,5 +339,38 @@ def test_grouped_mm_matches_the_dequantized_weight_forward_and_input_grad(make_b
     assert not bank.data.requires_grad and bank.data.grad is None
 
 
+def _counting_dequants(bank: FrozenExpertBank, monkeypatch) -> list:
+    calls = []
+    dequantize = FrozenExpertBank.dequantize_linear
+    monkeypatch.setattr(
+        FrozenExpertBank,
+        "dequantize_linear",
+        lambda self, *args, **kwargs: calls.append(1) or dequantize(self, *args, **kwargs),
+    )
+    return calls
+
+
+def test_a_forward_inside_the_backward_pass_hands_its_dequant_over(monkeypatch):
+    """A reentrant checkpoint's recompute runs its forward inside the backward pass: that ctx's backward then reads
+    the dequantized bank it just computed instead of dequantizing a third time."""
+    bank = _random_nvfp4_bank(2, 4, 2 * FUSED_DEQUANT_BLOCK)
+    calls = _counting_dequants(bank, monkeypatch)
+    monkeypatch.setattr(frozen_bank, "in_backward_pass", lambda: True)
+    x = torch.randn(5, bank.in_features, dtype=torch.bfloat16, requires_grad=True)
+    frozen_bank_grouped_mm(x, bank, offs=None).float().sum().backward()
+    assert len(calls) == 1
+    assert x.grad.abs().max() > 0
+
+
+def test_an_original_pass_dequantizes_again_in_backward(monkeypatch):
+    """The plain fwd/bwd contract is unchanged: no stash on the forward ctx, so backward dequantizes."""
+    bank = _random_nvfp4_bank(2, 4, 2 * FUSED_DEQUANT_BLOCK)
+    calls = _counting_dequants(bank, monkeypatch)
+    x = torch.randn(5, bank.in_features, dtype=torch.bfloat16, requires_grad=True)
+    frozen_bank_grouped_mm(x, bank, offs=None).float().sum().backward()
+    assert len(calls) == 2
+    assert x.grad.abs().max() > 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

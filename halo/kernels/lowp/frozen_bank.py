@@ -1,8 +1,9 @@
 """Frozen expert weights kept in a release's block-scaled format (NVFP4 or MXFP8) and dequantized to bf16 per GEMM.
 
 A bank holds one projection for this rank's experts in ``F.linear`` convention (``[E, N, K]``, blocks along ``K``).
-The grouped GEMM dequantizes it for the call and again in backward instead of saving the bf16 weight, and gives the
-weight no gradient: a bank is the frozen base under LoRA."""
+The grouped GEMM dequantizes it for the call and again in backward instead of saving the bf16 weight — a forward run
+inside the backward pass (a reentrant checkpoint's recompute) hands its own dequant over, and gives the weight no
+gradient: a bank is the frozen base under LoRA."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -166,13 +168,28 @@ class _FrozenBankGroupedMM(Function):
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        weight = bank.dequantize_linear()
+        if in_backward_pass():
+            # This forward is a reentrant checkpoint's recompute, run inside the backward pass: its ctx lives only
+            # until this node's own backward runs, so the dequantized bank hands over at no added peak — saving the
+            # backward a third dequantize of the same bank in one layer step.
+            ctx.weight = weight
+        return F.grouped_mm(mat_a, weight.to(mat_a.dtype).transpose(1, 2), offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
+        weight = getattr(ctx, "weight", None)
+        if weight is None:
+            weight = ctx.bank.dequantize_linear()
+        grad_a, _ = grouped_mm_grads(
+            None,
+            weight.to(grad_output.dtype).transpose(1, 2),
+            grad_output,
+            offs,
+            needs_a=ctx.needs_input_grad[0],
+            needs_b=False,
+        )
         return grad_a, None, None
 
 
