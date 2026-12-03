@@ -56,12 +56,14 @@ def test_chunked_logps_match_the_logits_forward():
         input_ids,
         completion_mask,
     )
-    torch.testing.assert_close(logps, _reference_logps(model, input_ids, attention_mask, mask).float(),
-                               rtol=TOLERANCE, atol=TOLERANCE)
+    torch.testing.assert_close(
+        logps, _reference_logps(model, input_ids, attention_mask, mask).float(), rtol=TOLERANCE, atol=TOLERANCE
+    )
     # The entropy is the fp32 softmax entropy at each masked position, zero elsewhere.
     logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits[:, :-1]
-    ref_entropy = -(F.log_softmax(logits[mask].float(), dim=-1).exp() *
-                    F.log_softmax(logits[mask].float(), dim=-1)).sum(-1)
+    ref_entropy = -(
+        F.log_softmax(logits[mask].float(), dim=-1).exp() * F.log_softmax(logits[mask].float(), dim=-1)
+    ).sum(-1)
     assert entropies.shape == mask.shape
     torch.testing.assert_close(entropies[mask], ref_entropy, rtol=TOLERANCE, atol=TOLERANCE)
     assert entropies[~mask].eq(0).all()

@@ -259,9 +259,7 @@ def test_hidden_state_scores_match_the_logits_plane():
         hidden, logits = _two_path_outputs(trainer, model)
         assert hidden.keys() == logits.keys()
         for key in hidden:
-            torch.testing.assert_close(
-                hidden[key], logits[key], rtol=1e-4, atol=1e-5, msg=f"{tag} {key} drifted"
-            )
+            torch.testing.assert_close(hidden[key], logits[key], rtol=1e-4, atol=1e-5, msg=f"{tag} {key} drifted")
 
 
 if __name__ == "__main__":

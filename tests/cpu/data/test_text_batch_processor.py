@@ -45,9 +45,7 @@ class TestBatchProcessor:
     def test_encode_batch_matches_row_semantics(self):
         backend = _backend()
         tokenizer = _fast(backend)
-        processor = build_text_batch_processor(
-            tokenizer, max_length=8, batch_encode=True, compact_mask=True
-        )
+        processor = build_text_batch_processor(tokenizer, max_length=8, batch_encode=True, compact_mask=True)
         out = processor({"text": self._TEXTS})
 
         rejection = build_rejection_row()
@@ -66,9 +64,7 @@ class TestBatchProcessor:
         # full document, so the processor must take the plain tokenizer path instead.
         for backend in (_backend(truncation=2), _backend(pad=True), _backend(truncation=2, pad=True)):
             tokenizer = _fast(backend)
-            processor = build_text_batch_processor(
-                tokenizer, max_length=8, batch_encode=True, compact_mask=True
-            )
+            processor = build_text_batch_processor(tokenizer, max_length=8, batch_encode=True, compact_mask=True)
             out = processor({"text": self._TEXTS})
             for i, text in enumerate(self._TEXTS):
                 if isinstance(text, str) and text:
