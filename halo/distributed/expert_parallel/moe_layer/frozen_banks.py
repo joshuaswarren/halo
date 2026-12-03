@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.moe.family_specs import MoEFamilySpec
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's global scale.
@@ -80,23 +81,32 @@ class EPFrozenBankMixin:
         if not self.has_frozen_banks:
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
         weight = self._prefetched_bank_weight(weight_attr)
+        # A recompute pass hands the dequantized down_proj to its own backward only: the smaller bank's stash frees
+        # at the first expert backward, where gate_up's would stay resident until the last.
         return frozen_bank_grouped_mm(
-            x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs, weight=weight
+            x.to(out_dtype),
+            self.build_frozen_bank(weight_attr),
+            offs=offs,
+            weight=weight,
+            hand_off=weight_attr == "down_proj" and in_backward_pass(),
         )
 
     def _prefetched_bank_weight(self, weight_attr: str) -> torch.Tensor | None:
-        """The weight ``_prefetch_frozen_bank_weights`` ran beside the dispatch: the compute stream waits on the
-        side stream once per layer, then reads the tensor for the rest of the step."""
+        """The weight ``_prefetch_frozen_bank_weights`` ran beside the dispatch: each stream the compute reads the
+        bank on waits on the side stream once, then reads the tensor for the rest of the step."""
         prefetched = getattr(self, "_prefetched_bank_weights", None)
         if not prefetched or weight_attr not in prefetched:
             return None
         weight = prefetched[weight_attr]
-        if weight.is_cuda and not self._prefetched_bank_synced:
+        if weight.is_cuda:
             current = torch.cuda.current_stream(weight.device)
-            current.wait_stream(self._prefetched_bank_stream)
-            for bank in prefetched.values():
-                bank.record_stream(current)
-            self._prefetched_bank_synced = True
+            # Each stream that consumes waits once, keyed by its stream id: a multi-chunk EP step can read the
+            # prefetched banks from more than one stream, and a one-shot flag would drop the second's wait.
+            if current.cuda_stream not in self._prefetched_bank_synced:
+                current.wait_stream(self._prefetched_bank_stream)
+                for bank in prefetched.values():
+                    bank.record_stream(current)
+                self._prefetched_bank_synced.add(current.cuda_stream)
         return weight
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:

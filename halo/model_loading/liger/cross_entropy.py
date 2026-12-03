@@ -134,6 +134,13 @@ def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict, fp32_logits: bool
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    head = model.lm_head
+    if not isinstance(head, nn.Linear) or getattr(head, "base_layer", None) is not None:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy contracts {type(model).__name__}'s lm_head.weight alone, but the "
+            f"head is a {type(head).__name__} — a PEFT wrapper's delta would silently drop out of the loss. Set "
+            f"fused_linear_cross_entropy: false for this checkpoint."
+        )
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "

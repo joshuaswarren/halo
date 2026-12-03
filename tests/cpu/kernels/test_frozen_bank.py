@@ -351,13 +351,12 @@ def _counting_dequants(bank: FrozenExpertBank, monkeypatch) -> list:
 
 
 def test_a_forward_inside_the_backward_pass_hands_its_dequant_over(monkeypatch):
-    """A reentrant checkpoint's recompute runs its forward inside the backward pass: that ctx's backward then reads
-    the dequantized bank it just computed instead of dequantizing a third time."""
+    """A reentrant checkpoint's recompute runs its forward inside the backward pass: the caller's ``hand_off``
+    stashes the dequantized bank on the ctx, whose backward then reads it instead of dequantizing a third time."""
     bank = _random_nvfp4_bank(2, 16, 64)
     calls = _counting_dequants(bank, monkeypatch)
-    monkeypatch.setattr(frozen_bank, "in_backward_pass", lambda: True)
     x, offs = _grouped_inputs(bank, (5, 0))
-    frozen_bank_grouped_mm(x.requires_grad_(True), bank, offs=offs).float().sum().backward()
+    frozen_bank_grouped_mm(x.requires_grad_(True), bank, offs=offs, hand_off=True).float().sum().backward()
     assert len(calls) == 1
     assert x.grad.abs().max() > 0
 

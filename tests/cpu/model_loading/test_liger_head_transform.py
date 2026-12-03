@@ -14,7 +14,6 @@ from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForC
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
-from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.head_transform import HeadTransform
 from tests.common.models import (
@@ -108,12 +107,13 @@ def test_fused_loss_scores_a_vocabulary_cut(monkeypatch):
 
 
 def test_inkling2s_fused_loss_is_its_head_loss(monkeypatch):
-    """The family patch, not the Liger applier, installs the fused-loss forward: the inkling2 rows run without
-    ``use_liger_kernel``, so a training forward with labels returns no logits and scores through the kernel."""
-    apply_inkling2_patches()
+    """The family's spec declares the fused head: ``use_liger_kernel`` installs it, and a training forward with
+    labels returns no logits and scores the softcap and vocabulary cut through the kernel."""
+    spec = next(spec for spec in LIGER_FAMILY_SPECS if "inkling2_text" in spec.model_types)
     monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", _torch_fused_loss)
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"], overrides={"final_logit_softcapping": 30.0})
+    apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
     model.train()
     input_ids = torch.randint(3, model.config.unpadded_vocab_size, (2, 12), generator=torch.Generator().manual_seed(1))
     labels = input_ids.clone()
@@ -123,6 +123,18 @@ def test_inkling2s_fused_loss_is_its_head_loss(monkeypatch):
         unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
     assert fused.logits is None, "the forward did not take the fused path"
     torch.testing.assert_close(fused.loss, unfused.loss)
+
+
+def test_the_fused_loss_refuses_a_peft_wrapped_head(monkeypatch):
+    """A PEFT adapter on lm_head would be skipped by the kernel's weight contraction, so the fused path refuses
+    rather than train a loss missing the delta; the unfused head keeps working."""
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
+    wrapped = torch.nn.Module()
+    wrapped.base_layer = model.lm_head
+    model.lm_head = wrapped
+    input_ids, labels = _batch(model)
+    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
+        model(input_ids=input_ids, labels=labels)
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

@@ -18,7 +18,6 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.models.gradient_checkpointing import in_backward_pass
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -170,16 +169,18 @@ class _FrozenBankGroupedMM(Function):
         offs: torch.Tensor | None,
         bank: FrozenExpertBank,
         weight: torch.Tensor | None,
+        hand_off: bool,
     ) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
         if weight is None:
             weight = bank.dequantize_linear()
-        if in_backward_pass():
+        if hand_off:
             # This forward is a reentrant checkpoint's recompute, run inside the backward pass: its ctx lives only
             # until this node's own backward runs, so the dequantized bank hands over at no added peak — saving the
-            # backward a third dequantize of the same bank in one layer step.
+            # backward a third dequantize of the same bank in one layer step. The caller offers the handoff on the
+            # projection whose stash frees soonest: gate_up's would sit resident until the layer's last backward.
             ctx.weight = weight
         return F.grouped_mm(mat_a, weight.to(mat_a.dtype).transpose(1, 2), offs=offs)
 
@@ -187,6 +188,7 @@ class _FrozenBankGroupedMM(Function):
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
         weight = getattr(ctx, "weight", None)
+        ctx.weight = None  # pop: the stash dies with this read, not at graph teardown
         if weight is None:
             weight = ctx.bank.dequantize_linear()
         grad_a, _ = grouped_mm_grads(
@@ -197,7 +199,7 @@ class _FrozenBankGroupedMM(Function):
             needs_a=ctx.needs_input_grad[0],
             needs_b=False,
         )
-        return grad_a, None, None, None
+        return grad_a, None, None, None, None
 
 
 def frozen_bank_grouped_mm(
@@ -206,7 +208,10 @@ def frozen_bank_grouped_mm(
     *,
     offs: torch.Tensor | None,
     weight: torch.Tensor | None = None,
+    hand_off: bool = False,
 ) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights. ``weight`` is the
-    bank already dequantized — a prefetch that ran beside the dispatch — and skips the dequantize inside."""
-    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, weight)
+    bank already dequantized — a prefetch that ran beside the dispatch — and skips the dequantize inside.
+    ``hand_off`` stashes the dequantized bank on the ctx for this node's own backward, which the caller offers only
+    on a reentrant checkpoint's recompute pass, where the stash frees as soon as that backward runs."""
+    return _FrozenBankGroupedMM.apply(mat_a, offs, bank, weight, hand_off)

@@ -370,12 +370,16 @@ class EPMoELayerBase(
         side = _shared_overlap_streams[idx]
         side.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(side), torch.no_grad():
+            # Only gate_up: the compute consumes it first and it is the biggest dequantize the dispatch hides. A
+            # second bank dequantized here would sit resident in the side stream's pool until its own compute read.
             weights = {
-                name: self.build_frozen_bank(name).dequantize_linear() for name in self._frozen_formats
+                name: self.build_frozen_bank(name).dequantize_linear()
+                for name in self._frozen_formats
+                if name == "gate_up_proj"
             }
         self._prefetched_bank_weights = weights
         self._prefetched_bank_stream = side
-        self._prefetched_bank_synced = False
+        self._prefetched_bank_synced = set()
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
