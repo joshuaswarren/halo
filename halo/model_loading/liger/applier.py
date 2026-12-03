@@ -45,6 +45,47 @@ def _upstream_applier(spec: LigerFamilySpec) -> Callable:
     return distinct.pop()
 
 
+def _inject_flce_chunk_mem_const(spec: LigerFamilySpec, model=None) -> list[str]:
+    """Rebind ``LigerForCausalLMLoss`` in the globals of each fused forward the upstream applier installed —
+    on the wrapper class for a ``model=None`` apply, bound on the instance otherwise — injecting the spec's
+    ``chunk_mem_const``, a kwarg the loss filters through to the fused op. Upstream leaves it at 1, so every
+    logits chunk re-reads the tied weight. Loud on upstream drift."""
+    const = spec.flce_chunk_mem_const
+    module = importlib.import_module(spec.modeling_module)
+    forwards = {
+        getattr(cls, "forward", None) for name in dir(module) if isinstance(cls := getattr(module, name), type)
+    }
+    if model is not None:
+        forwards.add(model.forward)
+    bound: list[str] = []
+    seen: set[int] = set()
+    for fn in forwards:
+        globals_ = getattr(fn, "__globals__", None)
+        if globals_ is None or id(globals_) in seen or globals_.get("__name__", "").split(".")[0] != "liger_kernel":
+            continue
+        seen.add(id(globals_))
+        original = globals_.get("LigerForCausalLMLoss")
+        if getattr(original, "_halo_flce_chunk_mem_const", None) == const:
+            bound.append(globals_["__name__"])
+            continue
+        if not callable(original):
+            continue
+
+        def loss(*args, _f=original, **kwargs):
+            kwargs.setdefault("chunk_mem_const", const)
+            return _f(*args, **kwargs)
+
+        loss._halo_flce_chunk_mem_const = const
+        globals_["LigerForCausalLMLoss"] = loss
+        bound.append(globals_["__name__"])
+    if not bound:
+        raise RuntimeError(
+            f"flce_chunk_mem_const on {spec.model_types[0]} found no upstream fused loss to budget; "
+            "re-audit against the installed liger-kernel."
+        )
+    return [f"chunk_mem_const={const} on {', '.join(sorted(set(bound)))}"]
+
+
 class LigerApplier:
     """The callable the dispatch resolves for one family, its signature built from the spec; ``upstream`` is a
     delegating spec's applier, run first."""
@@ -117,6 +158,8 @@ class LigerApplier:
             self.upstream(model=model, **upstream_flags)
             on = sorted(name for name, enabled in upstream_flags.items() if enabled)
             patched.append(f"{self.upstream.__name__}({', '.join(on)})")
+            if spec.flce_chunk_mem_const and upstream_flags.get("fused_linear_cross_entropy"):
+                patched += _inject_flce_chunk_mem_const(spec, model)
 
         if spec.modeling_module:
             patched += apply_fused_modules(importlib.import_module(spec.modeling_module), spec, flags)

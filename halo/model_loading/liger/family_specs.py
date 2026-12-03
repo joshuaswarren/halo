@@ -60,6 +60,10 @@ class LigerFamilySpec:
     # Upstream flags a delegating spec passes as False because it fills that role itself, where upstream's
     # variant is not the family's function or does not survive the EP layer.
     upstream_off: tuple[str, ...] = ()
+    # The transient-logits multiplier injected into a delegated fused loss (`chunk_mem_const` in upstream's
+    # FLCE signature): upstream defaults it to 1, which at a large vocab makes the kernel re-read the tied
+    # weight once per chunk. 0 leaves upstream's default.
+    flce_chunk_mem_const: int = 0
 
     def __post_init__(self) -> None:
         if not (self.modeling_module or self.remote_classes):
@@ -98,6 +102,16 @@ class LigerFamilySpec:
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
+        if self.flce_chunk_mem_const < 0:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets flce_chunk_mem_const="
+                f"{self.flce_chunk_mem_const}; expected a positive multiplier or 0"
+            )
+        if self.flce_chunk_mem_const and not self.delegates_to_upstream:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets flce_chunk_mem_const but does not delegate; "
+                f"the toolkit's own fused forward controls its chunking itself."
+            )
         for flag in self.upstream_off:
             role = _WITHHOLDABLE_UPSTREAM_ROLES.get(flag)
             if role is None or not getattr(self, role):
@@ -267,6 +281,26 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        delegates_to_upstream=True,
+        upstream_off=("geglu", "rms_norm"),
+    ),
+    # The `gemma4` wrapper is what every multimodal checkpoint loads as (`text_only_model` is refused:
+    # transformers' CausalLM mapping names `Gemma4ForConditionalGeneration` itself). Upstream's `gemma4`
+    # applier installs its fused forward on that class, the one that runs `lm_head` and the loss, so FLCE
+    # reaches the labels path and is the default: the [B*S, 262144] logits plane that binds 32k-token
+    # steps never materializes. The same tower takeovers apply — upstream's wrapper applier serves
+    # rms_norm/geglu through the text classes the spec patches.
+    LigerFamilySpec(
+        model_types=("gemma4",),
+        modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rms_norm=("Gemma4RMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("Gemma4TextMLP",),
+        flce_default=True,
+        # V=262144 at H=2816 and upstream's chunk_mem_const=1 makes 64 chunks that each re-read the
+        # 1.375 GiB tied weight; 8 is the multiplier upstream itself sets for gpt_oss.
+        flce_chunk_mem_const=8,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),

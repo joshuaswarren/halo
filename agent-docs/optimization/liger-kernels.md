@@ -14,8 +14,10 @@ Why fusion pays, counted in HBM round trips:
 The dispatch (`halo/model_loading/liger/dispatch.py`) resolves one applier per `model_type`: Halo's
 registry for the `model_type` or the wrapper's `text_config.model_type`, then upstream Liger's
 `MODEL_TYPE_TO_APPLY_LIGER_FN` in the same order. A multimodal wrapper whose text tower a Halo spec covers
-resolves to that spec even where upstream registers the wrapper (`gemma4`). Upstream's wrapper applier then
-never runs its own text-tower swaps over the roles the spec takes over.
+resolves to that spec even where upstream registers the wrapper — except `gemma4`, which a Halo spec lists
+itself and delegates to upstream's wrapper applier, the one that fuses `Gemma4ForConditionalGeneration`'s own
+head. There the spec's tower takeovers still hold: upstream's wrapper applier serves `rms_norm` and `geglu`
+through the text classes the spec patches, and the flags arrive withheld.
 
 Halo's registry is built from one declarative spec per family (`halo/model_loading/liger/family_specs.py`). A spec
 names the classes filling each role (RMSNorm, GLU MLP, causal-LM head), and only where the kernel computes
@@ -24,7 +26,7 @@ preserving its constructor signature and class name.
 
 Upstream Liger 0.8 covers Llama, Qwen2/3, Qwen3 MoE, Qwen3.5/3.6, Mistral, Mixtral, Gemma 2/3/4, GLM-4
 (incl. 4V MoE), OLMo 2/3, GptOss, Qwen3-Next, DeepSeek-V3/V4 and VLM wrappers; `qwen3_moe`, `qwen3_5*`,
-`qwen3_next`, `gpt_oss` and `gemma4_text` are extended or corrected by a
+`qwen3_next`, `gpt_oss`, `gemma4` and `gemma4_text` are extended or corrected by a
 [delegating spec](#upstream-covered-families-the-toolkit-extends).
 
 Halo covers the families below. Upstream has none of them except DeepSeek-V4 and Muse Glimmer, whose entries Halo's
@@ -124,6 +126,14 @@ Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through 
 `*ForCausalLM`, which that model never instantiates. `nemotron_h_omni` does instantiate it, but calls it with no labels
 and scores the loss itself, so the fused path never runs there either.
 
+`gemma4` is the exception that proves the rule: upstream's `gemma4` applier installs its fused forward on
+`Gemma4ForConditionalGeneration` itself, so Halo's `gemma4` spec delegates to it and the fused loss engages on
+the wrapper — what every multimodal Gemma 4 checkpoint loads as, since `text_only_model` is refused there
+(transformers' CausalLM mapping names the wrapper class itself). FLCE is its family default: the
+`[B*S, 262144]` logits plane a 32k-token step cannot afford never materializes. The spec also injects
+`chunk_mem_const=8` into the fused loss — at V=262144 and upstream's default of 1, each of the kernel's 64
+chunks re-reads the 1.375 GiB tied weight; 8 is the multiplier upstream itself sets for `gpt_oss`.
+
 A fused loss there would report as applied while the logits plane materializes anyway, and trade away the
 CE kernel that does reach the decoder. The dispatch therefore forces `fused_linear_cross_entropy` off
 whenever it resolved through the text config, warning if the config requested it, and keeps `cross_entropy`
@@ -144,7 +154,7 @@ sites, warning on a request, and `cross_entropy` serves the loss.
 
 ### Upstream-covered families the toolkit extends
 
-Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 resolve to a Halo applier that delegates: upstream
+Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 (the wrapper and its text tower) resolve to a Halo applier that delegates: upstream
 Liger's applier runs first with every flag it declares, and the spec adds the roles it leaves eager, or takes
 over (`upstream_off`) a role upstream gets wrong for the family.
 
@@ -155,7 +165,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
-| Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
+| Gemma 4 | `gemma4` (the wrapper; upstream's applier fuses `Gemma4ForConditionalGeneration`'s own head, so FLCE is the default), `gemma4_text` | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
 own registry (a family it stops covering fails at import), the delegating applier re-exports upstream's exact
@@ -381,7 +391,10 @@ The dispatch records the effective applied config on `model.config`, and
 `load_distributed_model` load, or after a direct `from_pretrained` whose config went through
 `apply_liger_kernel` (the GPU benchmarks). With FLCE applied it keeps `use_liger_kernel` on and pins
 `liger_kernel_config` to the applied dict, so TRL's re-application is an identical re-patch and its entropy
-guard knows logits are `None`; otherwise it turns the flag off.
+guard knows logits are `None`; otherwise it turns the flag off. It also drops the flag when the loaded class
+is not one the fused patch installed its forward on — `skip_logits` in the forward's signature is the marker —
+because a sibling head on the same `model_type` (the reward row's `Gemma4ForSequenceClassification` loads on
+`gemma4`) would hit upstream's applier type check and raise on re-application.
 
 HF Trainer re-applies through liger-kernel's own registry, running the applier registered for the model's
 own `model_type` alone, its defaults filling every omitted flag. Every config it re-applies (this pinned dict
