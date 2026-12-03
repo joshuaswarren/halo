@@ -3,6 +3,7 @@ policy and the protected-token entropy mask."""
 
 import inspect
 import logging
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -216,6 +217,24 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         frozen reference or eval-mode teacher takes the same path as the student."""
         return self.args.per_device_train_batch_size if self.model.training else self.args.per_device_eval_batch_size
 
+    def _chunked_head_resolves(self, model) -> bool:
+        """Whether the chunked scorer can reproduce this model's head — the same check ``_use_chunked_grpo_logprobs``
+        gates at construction, resolved lazily so an unflagged run still leaves the logits plane. ``False`` where the
+        output embedding does not resolve (a stub, a head adapter ``HeadProjector`` cannot reproduce). Deterministic
+        per model, so every rank reaches the same verdict; cached per model."""
+        unwrapped = self.accelerator.unwrap_model(model)
+        cache = getattr(self, "_chunked_head_resolutions", None)
+        if cache is None:
+            cache = self._chunked_head_resolutions = weakref.WeakKeyDictionary()
+        if unwrapped not in cache:
+            try:
+                self._resolve_output_embedding(unwrapped)
+                cache[unwrapped] = True
+            except Exception as error:
+                logger.info(f"GRPO log-prob scoring stays on the full-logits path: {error}")
+                cache[unwrapped] = False
+        return cache[unwrapped]
+
     def _reject_unreproducible_chunked_head(self) -> None:
         """Refuse a family, or a PEFT layer on the output embedding, the chunked sweep cannot reproduce before the first
         rollout. Pure local computation, so every rank reaches the same verdict."""
@@ -225,7 +244,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _verify_full_logits_fit(self, width: LogitsWidth | None) -> None:
         """COLLECTIVE when it runs. Refuse a full-logits loss forward that cannot fit, on every rank when one cannot;
         warn on a large share. A ``width`` of ``None`` means nothing bounds it."""
-        if self._use_chunked_grpo_logprobs or width is None or not torch.cuda.is_available():
+        if width is None or not torch.cuda.is_available():
+            return
+        auto_chunked = not getattr(self, "_model_accepts_multimodal", False) and getattr(
+            self, "_chunked_head_resolves", lambda model: False
+        )(self.model)
+        if self._use_chunked_grpo_logprobs or auto_chunked:
+            # The chunked sweep scores this run — the plane the check weighs never materializes.
             return
         head = self.accelerator.unwrap_model(self.model).get_output_embeddings()
         if head is None:
@@ -545,7 +570,11 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
         # route the KL's two sides through different paths.
         if batch_size is None:
             batch_size = self._scoring_batch_size()
-        chunked = self._use_chunked_grpo_logprobs
+        # The auto-resolution engages on text-only model classes only: on a multimodal config the flag alone routes,
+        # since whether a batch carries images can differ per rank and a mixed full/chunked split diverges FSDP2.
+        chunked = self._use_chunked_grpo_logprobs or (
+            not self._model_accepts_multimodal and self._chunked_head_resolves(model)
+        )
         is_multimodal = any(kwargs.get(k) is not None for k in self._MODALITY_KEYS)
         # Mixed full (image) / chunked (text) paths across ranks diverge FSDP2's collectives and deadlock
         # backward, so any multimodal batch routes all ranks to the full forward; text-only models skip this.

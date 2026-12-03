@@ -211,9 +211,26 @@ class DistributedTeacherDistillationTrainer(
         reject_topk_covering_vocab(self.args.distill_topk, self._vocab_width, self.model)
         if self.args.use_chunked_distillation_loss:
             self._reject_unchunkable_loss()
+        self._auto_chunked_loss = self.args.use_chunked_distillation_loss or self._auto_chunked_available()
         self._warn_if_full_logits_large()
         if is_global_main_process():
             logger.info(f"Teacher model moved to {device} and set to eval mode")
+
+    @property
+    def _chunked_loss_active(self) -> bool:
+        """The config flag, or the auto-verdict resolved at init — the run's metrics read no evaluation logits and
+        every compared model's head resolves to a ``HeadProjector``. Setting the flag itself stays a force."""
+        return self.args.use_chunked_distillation_loss or getattr(self, "_auto_chunked_loss", False)
+
+    def _auto_chunked_available(self) -> bool:
+        """``True`` where a run that never asked for the chunked loss can take it. Any refusal the explicit flag
+        would raise becomes a quiet ``False`` here: the run keeps the plane."""
+        try:
+            self._reject_unchunkable_loss()
+            return True
+        except Exception as error:
+            logger.info(f"Teacher-distillation loss stays on the full-logits path: {error}")
+            return False
 
     def _reject_unchunkable_loss(self) -> None:
         """Raise where ``use_chunked_distillation_loss`` cannot reproduce the full-logits loss, before the first step.
@@ -226,7 +243,11 @@ class DistributedTeacherDistillationTrainer(
         (the context window when unset) is an upper limit the data may never reach. Skipped on the chunked path, with
         no CUDA device or with no ``max_length``."""
         args = self.args
-        if args.use_chunked_distillation_loss or not torch.cuda.is_available() or (args.max_length or 0) <= 0:
+        if (
+            getattr(self, "_chunked_loss_active", args.use_chunked_distillation_loss)
+            or not torch.cuda.is_available()
+            or (args.max_length or 0) <= 0
+        ):
             return
         # Each model's forward returns all its head rows, more than the compared width when the two differ.
         vocab = max(
@@ -269,7 +290,7 @@ class DistributedTeacherDistillationTrainer(
         supervised[real_rows:] = False
 
         model_inputs = logits_forward_inputs(inputs)
-        if self.args.use_chunked_distillation_loss:
+        if self._chunked_loss_active:
             student_outputs = CausalLMOutputWithPast()
             distillation_loss, token_cross_entropy, gate = self._projected_loss_terms(
                 model, model_inputs, hard_labels, supervised
