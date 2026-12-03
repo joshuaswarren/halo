@@ -202,7 +202,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         logits = loss = token_accuracy = None
-        if skip_logits:
+        # The fused kernel exists on CUDA only; a CPU forward scores through the family's unfused path, which is
+        # the same arithmetic in eager ops.
+        if skip_logits and kept_hidden_states.is_cuda:
             loss, token_accuracy = _fused_causal_lm_loss(
                 self, transform, kept_hidden_states, labels, shift_labels, kwargs
             )

@@ -67,9 +67,14 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
     queries = self.query.float().view(-1, hidden_size)
-    # [..., blocks, queries], normalized over the blocks
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+    # The same attention upstream spells as two fp32 matmuls and a softmax over the blocks, as one kernel: queries on
+    # the query axis, the normed block states as keys and values.
+    return F.scaled_dot_product_attention(
+        queries.expand(*stacked_states.shape[:-2], -1, -1).contiguous(),
+        stacked_states,
+        stacked_states,
+        scale=hidden_size**-0.5,
+    ).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -98,9 +103,13 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
-    # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    # [..., 4, hidden]: the block softmax as one fused attention pass, as above.
+    return F.scaled_dot_product_attention(
+        queries.expand(*stacked_states.shape[:-2], -1, -1).contiguous(),
+        stacked_states,
+        stacked_states,
+        scale=hidden_size**-0.5,
+    )
 
 
 def _relative_distance_forward(upstream):
