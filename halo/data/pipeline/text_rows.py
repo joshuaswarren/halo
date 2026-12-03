@@ -152,6 +152,21 @@ def build_chat_row_processor(
     return process_row
 
 
+def _finish_text_ids(
+    ids: list[int], eos_id: int | None, max_length: int, append_eos: bool, truncate: bool
+) -> dict[str, Any]:
+    """One raw-text document's output row: the trailing EOS, capped so it survives ``truncate``."""
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    if truncate:
+        cap = max_length - 1 if add_eos else max_length
+        if len(ids) > cap:
+            ids = ids[:cap]
+    if add_eos:
+        ids = ids + [eos_id]
+    return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -169,14 +184,47 @@ def build_text_row_processor(
         if not isinstance(text, str) or not text:
             return build_rejection_row()
         ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+        return _finish_text_ids(ids, eos_id, max_length, append_eos, truncate)
 
     return process_row
+
+
+def build_text_batch_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    text_field: str = "text",
+    append_eos: bool = True,
+    truncate: bool = True,
+    batch_encode: bool = False,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The ``batched=True`` form of :func:`build_text_row_processor`. ``batch_encode`` encodes the batch's valid texts
+    in one backend ``encode_batch`` call instead of one HF ``__call__`` each: identical ids at a fraction of the
+    per-call overhead. Only for backends whose ``tokenizer`` is the HF tokenizer itself — a proxy backend encodes
+    per row, as the row processor does."""
+    eos_id = tokenizer.eos_token_id
+    backend_tokenizer = getattr(tokenizer, "backend_tokenizer", None) if batch_encode else None
+
+    def process_batch(batch: dict[str, Any]) -> dict[str, Any]:
+        texts = batch[text_field]
+        valid = [(i, text) for i, text in enumerate(texts) if isinstance(text, str) and text]
+        if backend_tokenizer is not None:
+            encoded = [
+                encoding.ids
+                for encoding in backend_tokenizer.encode_batch([text for _, text in valid], add_special_tokens=False)
+            ]
+        else:
+            encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for _, text in valid]
+        ids_by_row = dict(zip((i for i, _ in valid), encoded, strict=True))
+        input_ids, attention_mask = [], []
+        rejection = build_rejection_row()
+        for i in range(len(texts)):
+            row = (
+                _finish_text_ids(ids_by_row[i], eos_id, max_length, append_eos, truncate)
+                if i in ids_by_row
+                else rejection
+            )
+            input_ids.append(row["input_ids"])
+            attention_mask.append(row["attention_mask"])
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    return process_batch
