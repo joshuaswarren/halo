@@ -11,7 +11,10 @@ from contextlib import contextmanager
 from typing import ClassVar
 
 import torch
+from accelerate.utils import is_peft_model
 from datasets import Dataset, concatenate_datasets
+from peft import PromptLearningConfig
+from peft.tuners.tuners_utils import BaseTunerLayer
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 from trl.trainer.utils import (
@@ -23,6 +26,10 @@ from trl.trainer.utils import (
 
 from halo.checkpoint.format import REFERENCE_LOGPS_FILE
 from halo.kernels.logprobs import selective_logprobs
+from halo.model_loading.model_preparation import resolve_build_config
+from halo.models.attention.selection import declared_model_class
+from halo.models.head_transform import resolve_head_transform, verify_head_transform
+from halo.models.introspection.config_access import text_config
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.training_args_overrides import disable_trl_liger
@@ -89,6 +96,81 @@ def _trl_trainer_class(cls: type) -> type | None:
     )
 
 
+def _ctor_model_config(model_or_id, training_args):
+    """The config the trainer's forwards carry: a module's own, or a checkpoint id's resolved build config."""
+    if isinstance(model_or_id, torch.nn.Module):
+        return getattr(model_or_id, "config", None)
+    if not isinstance(model_or_id, str):
+        return None
+    init_kwargs = getattr(training_args, "model_init_kwargs", None) or {}
+    return resolve_build_config(
+        model_or_id,
+        revision=init_kwargs.get("revision"),
+        trust_remote_code=init_kwargs.get(
+            "trust_remote_code", getattr(training_args, "trust_remote_code", False)
+        ),
+    )
+
+
+def _trl_chunked_logps_covers(model_or_id, training_args, ctor_kwargs) -> bool:
+    """True when TRL's chunked log-prob path provably reproduces the forward it replaces: the family's head
+    transform is the ``(logit_scale, softcap)`` pair ``_ChunkedLogProbFunction`` applies on top of the head's own
+    bias — a ``hidden_scale`` or a truncated vocabulary would be scored differently — and none of the cases TRL
+    refuses outright are set (a nonzero router-aux coefficient, WPO weighting, ``compute_metrics``, an adapted or
+    prompt-learned head). False whenever the model or its transform cannot be resolved, so an unverifiable setup
+    keeps the logits path."""
+    if not getattr(training_args, "use_liger_kernel", False):
+        return False
+    if getattr(training_args, "use_weighting", False) or ctor_kwargs.get("compute_metrics") is not None:
+        return False
+    peft_config = ctor_kwargs.get("peft_config")
+    if peft_config is not None and (
+        getattr(peft_config, "is_prompt_learning", False)
+        or any("lm_head" in target for target in getattr(peft_config, "target_modules", None) or ())
+    ):
+        return False
+    # Halo's use_peft path hands the target list through the args rather than a PeftConfig.
+    if getattr(training_args, "use_peft", False) and any(
+        "lm_head" in target for target in getattr(training_args, "lora_target_modules", None) or ()
+    ):
+        return False
+    if isinstance(model_or_id, torch.nn.Module) and is_peft_model(model_or_id) and (
+        isinstance(model_or_id.get_output_embeddings(), BaseTunerLayer)
+        or any(isinstance(cfg, PromptLearningConfig) for cfg in model_or_id.peft_config.values())
+    ):
+        return False
+    try:
+        config = _ctor_model_config(model_or_id, training_args)
+    except Exception:
+        return False
+    if config is None:
+        return False
+    text = text_config(config)
+    coef = getattr(training_args, "router_aux_loss_coef", None)
+    coef = getattr(text, "router_aux_loss_coef", 0.0) if coef is None else coef
+    if hasattr(text, "output_router_logits") and coef != 0.0:
+        return False
+    try:
+        transform = (
+            resolve_head_transform(model_or_id)
+            if isinstance(model_or_id, torch.nn.Module)
+            else verify_head_transform(declared_model_class(config), config)
+        )
+    except Exception:
+        return False
+    # The scale TRL reads off the text config, with its unscaled reading of absent fields reproduced.
+    trl_scale = getattr(text, "logit_scale", None)
+    if trl_scale is None:
+        trl_scale = getattr(text, "output_multiplier", None)
+    return (
+        transform.hidden_scale is None
+        and transform.vocab_size is None
+        and transform.softcap == getattr(text, "final_logit_softcapping", None)
+        and (1.0 if transform.logit_scale is None else transform.logit_scale)
+        == (1.0 if trl_scale is None else trl_scale)
+    )
+
+
 def _attach_reference_columns(dataset: Dataset, columns: Mapping[str, torch.Tensor]) -> Dataset:
     appended = Dataset.from_dict({name: values.float().numpy() for name, values in columns.items()})
     return concatenate_datasets([dataset, appended], axis=1)
@@ -117,8 +199,12 @@ class TRLPreferenceMixin(ReferenceLogpsMixin):
             cls.CTOR_POSITIONS = resolve_ctor_positions(trl_trainer, "model", "args", "ref_model")
 
     def __init__(self, *args, **kwargs):
-        # Must precede _init_distributed_config.
-        disable_trl_liger(get_ctor_config(args, kwargs, self.CTOR_POSITIONS), self.LIGER_DISABLE_REASON)
+        # Must precede _init_distributed_config. TRL's flag stands where its chunked log-prob path provably
+        # reproduces this model's head transform — the logits plane it skips is the run's largest activation.
+        model_arg = get_ctor_arg(args, kwargs, "model", self.CTOR_POSITIONS)
+        training_args = get_ctor_config(args, kwargs, self.CTOR_POSITIONS)
+        if not _trl_chunked_logps_covers(model_arg, training_args, kwargs):
+            disable_trl_liger(training_args, self.LIGER_DISABLE_REASON)
         self._init_reference_resume(kwargs)
         kwargs = self._init_distributed_config(kwargs, ctor_args=args, ctor_positions=self.CTOR_POSITIONS)
         self._validate_reference_model(get_ctor_arg(args, kwargs, "ref_model", self.CTOR_POSITIONS))

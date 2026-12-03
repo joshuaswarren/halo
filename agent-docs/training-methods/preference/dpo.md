@@ -47,7 +47,7 @@ The trainer sums sequence log-probs in fp32. TRL's own `selective_log_softmax` k
 
 Terms TRL takes from the logits directly keep TRL's precision: the `sft` loss type's cross-entropy, WPO's normalizer, and the `entropy`, `logits/*` and `mean_token_accuracy` metrics. Reference columns the dataset supplies keep the precision they were computed in.
 
-Every run takes the fp32 path. The trainer turns TRL's `use_liger_kernel` off at construction: the flag selects TRL's chunked log-prob path, which refuses the router aux loss and skips the family's head transform. Liger kernels applied at load are unaffected.
+Where TRL's chunked log-prob path provably reproduces the model's forward — the family's verified head transform is the `(logit_scale, softcap)` pair and head bias its `_ChunkedLogProbFunction` applies, and none of the cases TRL refuses outright are set (a nonzero router-aux coefficient, `use_weighting`, `compute_metrics`, an adapted or prompt-learned head) — `use_liger_kernel` stands: per-token log-probs and entropies come straight from the hidden states and the `[chosen ⧺ rejected, T, V]` logits plane is never materialized, which also drops the `logits/*` and `mean_token_accuracy` metrics TRL reads off that plane. Everywhere else the trainer turns the flag off at construction and every run takes the fp32 path. Liger kernels applied at load are unaffected either way.
 
 ## Reference model
 

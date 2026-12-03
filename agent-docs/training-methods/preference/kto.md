@@ -2,7 +2,7 @@
 
 Kahneman-Tversky Optimization trains on **unpaired** binary feedback: each row is one completion labeled desirable or not. Use it for thumbs-up/down labels rather than preference pairs; for chosen/rejected pairs use [DPO](dpo.md) or [SMPO](smpo.md), for several scored completions per prompt [Offline GRPO](../grpo/offline.md).
 
-Trainer `DistributedKTOTrainer`, script `scripts/training/preference/kto.py` (text or VLM). EP, TP, ETP and PP apply. CP does not, because TRL's loss path is not CP-aware. TRL's `use_liger_kernel` is turned off at construction: it selects TRL's chunked log-prob path, which rejects the router aux loss. Liger kernels still apply at the model level.
+Trainer `DistributedKTOTrainer`, script `scripts/training/preference/kto.py` (text or VLM). EP, TP, ETP and PP apply. CP does not, because TRL's loss path is not CP-aware. TRL's `use_liger_kernel` is turned off at construction unless its chunked log-prob path provably reproduces the family's head transform and none of its refusal cases are set — the same gate [DPO](dpo.md#log-prob-precision) describes, which keeps the `[B, T, V]` logits plane unmaterialized. Liger kernels still apply at the model level either way.
 
 ## Dataset
 

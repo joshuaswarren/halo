@@ -101,9 +101,9 @@ class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
     FORWARD_ROWS_PER_EXAMPLE = 2
     REFERENCE_COLUMNS = ("ref_chosen_logps", "ref_rejected_logps")
     LIGER_DISABLE_REASON = (
-        "Disabling TRL's use_liger_kernel for DPO: TRL's chunked DPO log-prob path refuses the router "
-        "aux loss and skips the family's head transform. Liger kernels are still applied at the model "
-        "level by load_distributed_model."
+        "Disabling TRL's use_liger_kernel for DPO: TRL's chunked DPO log-prob path cannot reproduce this "
+        "configuration (a router aux loss, a head transform beyond its (scale, softcap) coverage, or one of "
+        "TRL's own refusals). Liger kernels are still applied at the model level by load_distributed_model."
     )
 
     def __init__(self, *args, **kwargs):
