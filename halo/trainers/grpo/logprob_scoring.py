@@ -3,7 +3,6 @@ policy and the protected-token entropy mask."""
 
 import inspect
 import logging
-import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -26,7 +25,6 @@ from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
-from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import segment_markers_for
@@ -35,7 +33,7 @@ from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
-from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
+from halo.trainers.head_projection import HeadProjector
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
 logger = logging.getLogger(__name__)
@@ -488,20 +486,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return logps, shifted_labels
 
     def _head_projector(self, unwrapped_model) -> HeadProjector:
-        """COLLECTIVE where the head's tensors are DTensors (one gather each). Called inside the redirected forward."""
-        return self._resolve_output_embedding(unwrapped_model).projector()
-
-    def _resolve_output_embedding(self, unwrapped_model) -> OutputEmbedding:
-        """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
-        ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
-        drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
-        embeddings = getattr(self, "_output_embeddings", None)
-        if embeddings is None:
-            embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
+        return super()._head_projector(unwrapped_model)
 
 
 def _tp_gathered_output_head(model) -> torch.nn.Module | None:

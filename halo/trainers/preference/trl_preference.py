@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import ClassVar
@@ -30,7 +29,6 @@ from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.config_fields import resolve_expert_count, resolve_router_topk
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.head_projection import resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, reject_backbone_without_image_inputs
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.training_args_overrides import disable_trl_liger
@@ -158,17 +156,6 @@ class TRLPreferenceMixin(HiddenStateForwardMixin, ReferenceLogpsMixin):
             logger.info(f"Preference log-probs stay on the full-logits path: {error}")
             return False
         return True
-
-    def _resolve_output_embedding(self, unwrapped_model):
-        """Resolved once per model, as the resolution walks its module tree. Held weakly, so a reference
-        model the run drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
-        embeddings = getattr(self, "_output_embeddings", None)
-        if embeddings is None:
-            embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
 
     def _get_per_token_logps_and_entropies(self, model, model_kwargs, input_ids, completion_mask):
         """TRL's chunked-path hook: ``(logps, entropies, outputs)`` at the completion-masked next-token

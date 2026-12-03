@@ -2,6 +2,7 @@
 redirection that keeps the wrapper's forward hooks firing, the EP capacity scope and the verified head transform."""
 
 import inspect
+import weakref
 from dataclasses import dataclass
 
 import torch
@@ -94,6 +95,23 @@ class HiddenStateForwardMixin:
         if id(base) not in transforms:
             transforms[id(base)] = resolve_head_transform(base)
         return transforms[id(base)]
+
+    def _head_projector(self, unwrapped_model):
+        """The model's output embedding read as tensors; COLLECTIVE where they are DTensors. Called inside the
+        redirected forward."""
+        return self._resolve_output_embedding(unwrapped_model).projector()
+
+    def _resolve_output_embedding(self, unwrapped_model) -> OutputEmbedding:
+        """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
+        ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
+        drops takes its head with it."""
+        base = base_transformers_model(unwrapped_model)
+        embeddings = getattr(self, "_output_embeddings", None)
+        if embeddings is None:
+            embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
+        if base not in embeddings:
+            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
+        return embeddings[base]
 
     def _resolve_projected_model(self, model: torch.nn.Module) -> ProjectedModel:
         """Raises where projecting the last hidden state cannot reproduce ``model``'s forward: a backbone that drops its
