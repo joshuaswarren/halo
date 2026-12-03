@@ -1,0 +1,185 @@
+"""Grouped GEMM as two Triton kernels, for the GPUs torch's ``F.grouped_mm`` has no fused kernel for. On compute
+capability 12.x (RTX PRO 6000, RTX 50-series) torch falls back to one cuBLAS GEMM per group, most with a split-K reduce
+after it, which leaves an MoE layer launch-bound. Both kernels read the group ends ``offs`` on the device, so neither
+syncs the host, and each group's rows are tiled without padding."""
+
+import torch
+import triton
+import triton.language as tl
+
+# Swept on an RTX PRO 6000 at Inkling-2-Mini's expert shapes (64 rows per expert on average): 1.8x to 3.1x torch's
+# per-group loop per projection. Past ``GROUPED_MM_SMALL_TILE_DIM`` mean rows the loop's GEMMs are big enough to match.
+_ROW_TILE, _COL_TILE, _K_TILE, _WARPS, _STAGES = 64, 64, 64, 4, 4
+
+
+@triton.jit
+def _rows_by_group_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    offs_ptr,
+    tile_end_ptr,
+    n_cols,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_om,
+    stride_on,
+    DEPTH: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``out[rows of g] = a[rows of g] @ b[g]``. Program ``(m, n)`` takes row tile ``m`` of the flattened per-group
+    tile list (``tile_end`` its inclusive scan) and column tile ``n``; programs past the last tile exit."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    if pid_m >= tl.load(tile_end_ptr + N_GROUPS - 1):
+        return
+    lo = 0
+    hi = N_GROUPS - 1
+    for _ in tl.static_range(SEARCH_STEPS):
+        mid = (lo + hi) // 2
+        right = tl.load(tile_end_ptr + mid) <= pid_m
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(right, hi, mid)
+    group = lo
+    first_tile = tl.where(group > 0, tl.load(tile_end_ptr + group - 1, mask=group > 0, other=0), 0)
+    group_start = tl.where(group > 0, tl.load(offs_ptr + group - 1, mask=group > 0, other=0), 0)
+    group_end = tl.load(offs_ptr + group)
+
+    rows = group_start + (pid_m - first_tile) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    ks = tl.arange(0, BLOCK_K)
+    row_ok = rows < group_end
+    col_ok = cols < n_cols
+    a_ptrs = a_ptr + rows[:, None].to(tl.int64) * stride_am + ks[None, :] * stride_ak
+    b_ptrs = b_ptr + group.to(tl.int64) * stride_be + ks[:, None] * stride_bk + cols[None, :] * stride_bn
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in tl.range(0, DEPTH, BLOCK_K):
+        k_ok = (k + ks) < DEPTH
+        a = tl.load(a_ptrs, mask=row_ok[:, None] & k_ok[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=k_ok[:, None] & col_ok[None, :], other=0.0)
+        acc = tl.dot(a, b, acc)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+    out_ptrs = out_ptr + rows[:, None].to(tl.int64) * stride_om + cols[None, :] * stride_on
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=row_ok[:, None] & col_ok[None, :])
+
+
+@triton.jit
+def _weight_grad_kernel(
+    a_ptr,
+    g_ptr,
+    out_ptr,
+    offs_ptr,
+    n_left,
+    n_right,
+    stride_am,
+    stride_ak,
+    stride_gm,
+    stride_gn,
+    stride_oe,
+    stride_ok,
+    stride_on,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """``out[g] = a[rows of g].T @ grad[rows of g]``: program ``(g, k, n)`` sums its group's rows in order, so the
+    result is deterministic, and an empty group writes zeros."""
+    group = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_n = tl.program_id(2)
+    group_start = tl.where(group > 0, tl.load(offs_ptr + group - 1, mask=group > 0, other=0), 0)
+    group_end = tl.load(offs_ptr + group)
+    ks = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    ms = tl.arange(0, BLOCK_M)
+    k_ok = ks < n_left
+    col_ok = cols < n_right
+    acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+    # A data-dependent trip count: a while loop, as Triton's interpreter cannot index a runtime range bound.
+    m = group_start
+    while m < group_end:
+        rows = m + ms
+        row_ok = rows < group_end
+        a = tl.load(
+            a_ptr + rows[None, :].to(tl.int64) * stride_am + ks[:, None] * stride_ak,
+            mask=k_ok[:, None] & row_ok[None, :],
+            other=0.0,
+        )
+        g = tl.load(
+            g_ptr + rows[:, None].to(tl.int64) * stride_gm + cols[None, :] * stride_gn,
+            mask=row_ok[:, None] & col_ok[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(a, g, acc)
+        m += BLOCK_M
+    out_ptrs = out_ptr + group.to(tl.int64) * stride_oe + ks[:, None] * stride_ok + cols[None, :] * stride_on
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=k_ok[:, None] & col_ok[None, :])
+
+
+def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    """``F.grouped_mm(mat_a [M, K], mat_b [G, K, N], offs=offs)``: ``offs`` the int32 group ends; rows past the last
+    end are left unwritten, as torch leaves them."""
+    n_rows, depth = mat_a.shape
+    n_groups, _, n_cols = mat_b.shape
+    out = torch.empty((n_rows, n_cols), device=mat_a.device, dtype=mat_a.dtype)
+    if n_rows == 0 or n_cols == 0:
+        return out
+    starts = torch.cat([offs.new_zeros(1), offs[:-1]])
+    tile_end = torch.cumsum((offs - starts + _ROW_TILE - 1) // _ROW_TILE, 0, dtype=torch.int32)
+    # At most one partial tile per group beyond the full ones.
+    grid = (triton.cdiv(n_rows, _ROW_TILE) + n_groups, triton.cdiv(n_cols, _COL_TILE))
+    _rows_by_group_kernel[grid](
+        mat_a,
+        mat_b,
+        out,
+        offs,
+        tile_end,
+        n_cols,
+        *mat_a.stride(),
+        *mat_b.stride(),
+        *out.stride(),
+        DEPTH=depth,
+        N_GROUPS=n_groups,
+        SEARCH_STEPS=max(1, (n_groups - 1).bit_length()),
+        BLOCK_M=_ROW_TILE,
+        BLOCK_N=_COL_TILE,
+        BLOCK_K=_K_TILE,
+        num_warps=_WARPS,
+        num_stages=_STAGES,
+    )
+    return out
+
+
+def grouped_mm_weight_grad(mat_a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    """``F.grouped_mm(mat_a.T, grad, offs=offs)`` for ``mat_a [M, K]`` and ``grad [M, N]``: ``[G, K, N]``, one
+    ``mat_a.T @ grad`` over each group's rows."""
+    n_left, n_right, n_groups = mat_a.shape[1], grad.shape[1], offs.shape[0]
+    out = torch.empty((n_groups, n_left, n_right), device=grad.device, dtype=grad.dtype)
+    if out.numel() == 0:
+        return out
+    grid = (n_groups, triton.cdiv(n_left, _K_TILE), triton.cdiv(n_right, _COL_TILE))
+    _weight_grad_kernel[grid](
+        mat_a,
+        grad,
+        out,
+        offs,
+        n_left,
+        n_right,
+        *mat_a.stride(),
+        *grad.stride(),
+        *out.stride(),
+        BLOCK_M=_ROW_TILE,
+        BLOCK_K=_K_TILE,
+        BLOCK_N=_COL_TILE,
+        num_warps=_WARPS,
+        num_stages=_STAGES,
+    )
+    return out
