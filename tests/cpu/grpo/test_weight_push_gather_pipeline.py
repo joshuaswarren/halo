@@ -41,16 +41,27 @@ class _RecordingForwarder:
         pass
 
 
+class _DTParam:
+    """A param stand-in whose ``.data`` is a ``Shard(0)`` DTensor — assigning a DTensor to a real
+    ``nn.Parameter``'s ``.data`` unwraps it, so the batch-path tests feed these through a stub
+    ``_dense_params``."""
+
+    def __init__(self, data):
+        self.data = data
+
+
 def test_gather_prefetches_across_a_serial_gap(mesh1, monkeypatch):
     # Params interleave serial -> batch -> serial -> batch -> serial; the second batch's all-gather must
     # be issued before the serial sends that separate the two batches, so it flies through them.
     model = nn.Sequential(*[nn.Linear(2, 2) for _ in range(4)])
     dts = {
-        id(model[1].weight): _dt(model[1].weight.data, mesh1),
-        id(model[1].bias): _dt(model[1].bias.data, mesh1),
-        id(model[3].weight): _dt(model[3].weight.data, mesh1),
+        "1.weight": _dt(model[1].weight.data, mesh1),
+        "1.bias": _dt(model[1].bias.data, mesh1),
+        "3.weight": _dt(model[3].weight.data, mesh1),
     }
-    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts.get(id(param), param.data))
+    stubs = [(name, _DTParam(dts[name]) if name in dts else param) for name, param in model.named_parameters()]
+    monkeypatch.setattr(wp, "_dense_params", lambda m, ep_layers: iter(stubs))
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: param.data)
     events = []
 
     def gather(t, dim, group, ws):
@@ -81,10 +92,12 @@ def test_gather_prefetches_across_a_serial_gap(mesh1, monkeypatch):
 def test_pipeline_send_order_and_bytes_match_serial_reference(mesh1, monkeypatch):
     model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(2, 2))
     dts = {
-        id(model[0].weight): _dt(model[0].weight.data, mesh1),
-        id(model[1].weight): _dt(model[1].weight.data, mesh1),
+        "0.weight": _dt(model[0].weight.data, mesh1),
+        "1.weight": _dt(model[1].weight.data, mesh1),
     }
-    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts.get(id(param), param.data))
+    stubs = [(name, _DTParam(dts[name]) if name in dts else param) for name, param in model.named_parameters()]
+    monkeypatch.setattr(wp, "_dense_params", lambda m, ep_layers: iter(stubs))
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: param.data)
     monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: t)
     forwarder = _RecordingForwarder()
 
@@ -94,5 +107,5 @@ def test_pipeline_send_order_and_bytes_match_serial_reference(mesh1, monkeypatch
     assert names == [name for name, _ in model.named_parameters()], "send order must stay param order"
     sent = {name: t for name, t, _ in forwarder.sent}
     for name, param in model.named_parameters():
-        expected = dts[id(param)].to_local() if id(param) in dts else param.data
+        expected = dts[name].to_local() if name in dts else param.data
         assert torch.equal(sent[name], expected), f"{name} changed on the wire"

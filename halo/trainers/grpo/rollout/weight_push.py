@@ -609,11 +609,13 @@ def _send_dense_weights(
     folded: set[int] = set()
 
     # Plan pass: batch boundaries are a function of the param order every rank shares, so issues stay in step.
-    # The folded data rides along so the execution walk never re-folds (a LoRA fold is real compute, and the
-    # wire must be built from the exact tensor the plan classified).
-    batches: list[tuple[list[tuple[str, torch.Tensor, torch.Tensor]], object]] = []
+    # The plan keeps only (name, param) — a fold clone made here would be retained until every send drained,
+    # doubling a LoRA run's weight memory; lora_folded_data runs inside issue_next / the serial send so each
+    # clone frees as soon as its batch drains. Classification reads param.data: a fold preserves shape, dtype
+    # and placements, so what the gate sees is what the wire will carry.
+    batches: list[tuple[list[tuple[str, torch.Tensor]], object]] = []
     plan: list[tuple] = []
-    batch: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    batch: list[tuple[str, torch.Tensor]] = []
     batch_bytes = 0
     batch_group = None
     batch_dtype: torch.dtype | None = None
@@ -629,20 +631,23 @@ def _send_dense_weights(
             batch_dtype = None
 
     for name, param in _dense_params(model, ep_layers):
-        folded_data = lora_folded_data(param, folds)
         if id(param) in folds:
             folded.add(id(param))
-        if _shard0_batchable(folded_data, batch_group, batch_dtype):
+        data = param.data
+        # A param the open batch refuses closes it, then starts a new one if it is itself batchable — a
+        # dtype or mesh change is a batch boundary, not a reason to drop to a serial gather.
+        if not _shard0_batchable(data, batch_group, batch_dtype):
+            close_batch()
+        if _shard0_batchable(data, batch_group, batch_dtype):
             if batch_group is None:
-                batch_group = folded_data.device_mesh.get_group()
-                batch_dtype = folded_data.dtype
-            batch.append((name, param, folded_data))
-            batch_bytes += folded_data.to_local().numel() * folded_data.element_size() * batch_group.size()
+                batch_group = data.device_mesh.get_group()
+                batch_dtype = data.dtype
+            batch.append((name, param))
+            batch_bytes += data.to_local().numel() * data.element_size() * batch_group.size()
             if batch_bytes >= WEIGHT_SYNC_CHUNK_BYTES:
                 close_batch()
-            continue
-        close_batch()
-        plan.append(("serial", name, param, folded_data))
+        else:
+            plan.append(("serial", name, param))
     close_batch()
 
     # Gather-prefetch: the pending entry is always the earliest undrained batch, so issue and drain orders
@@ -657,7 +662,7 @@ def _send_dense_weights(
         if pending is not None or next_issue >= len(batches):
             return
         items_raw, group = batches[next_issue]
-        items = [(name, folded_data) for name, _, folded_data in items_raw]
+        items = [(name, lora_folded_data(param, folds)) for name, param in items_raw]
         if not stream_checked:
             stream_checked = True
             if items[0][1].is_cuda:
@@ -694,7 +699,8 @@ def _send_dense_weights(
             drain_pending()
             issue_next()
             continue
-        _, name, param, folded_data = entry
+        _, name, param = entry
+        folded_data = lora_folded_data(param, folds)
         data = materialize_dtensor(folded_data)
         if forwarder is not None:
             # Fresh tensors the push made are send-owned: a gather's full_tensor output (folded_data is a

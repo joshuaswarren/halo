@@ -140,13 +140,83 @@ def test_recompute_slots_are_keyed_per_chunk():
         assert scope.slot(owner, "dispatch.1")["tag"] == "b"
 
 
+class _FakeCudaFlat:
+    """Just what ``_use_two_chunk`` reads: a CUDA flag and a token count — the real overlap still needs a GPU,
+    but the gate's branches don't."""
+
+    is_cuda = True
+
+    def __init__(self, tokens: int = 8):
+        self.shape = torch.Size([tokens, 4])
+
+
 def test_use_two_chunk_gate_requires_cuda_and_a_group_min():
     dispatcher = _RecordingDispatcher()
     layer = _layer(dispatcher)
     flat = torch.randn(8, 4)  # CPU tensor
 
     # CPU: never chunk, whatever the group-min says.
-    assert not EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2)
+    assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
     # ep_size <= 1 (noop dispatcher): never chunk.
     dispatcher.ep_size = 1
-    assert not EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2)
+    assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
+
+
+def test_gate_decides_and_reports_the_ensure_it_ran():
+    dispatcher = _RecordingDispatcher()
+    dispatcher.group_min_tokens = 4096  # above the 2048 floor
+    layer = _layer(dispatcher)
+    flat = _FakeCudaFlat()
+
+    assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (True, True)
+    dispatcher.calls.clear()
+    dispatcher.group_min_tokens = 16  # below the floor: serial span, but the ensure already ran
+    assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, True)
+    assert dispatcher.calls == [("ensure", None)]
+
+
+def test_gate_replays_the_slot_on_recompute_without_a_second_ensure():
+    dispatcher = _RecordingDispatcher()
+    dispatcher.group_min_tokens = 4096
+    layer = _layer(dispatcher)
+    flat = _FakeCudaFlat()
+    scope = RecomputeScope()
+
+    # Reentrant first pass runs under no_grad: decides, ensures once, records the decision.
+    with scope, torch.no_grad():
+        assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (True, True)
+    dispatcher.calls.clear()
+    # Recompute replays the slot: same decision even though the floor now says otherwise (it proves the
+    # replay, not a re-decision), and no ensure — a collective the replay must not enter.
+    dispatcher.group_min_tokens = 0
+    with scope:
+        assert scope.is_recompute
+        assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (True, False)
+    assert ("ensure", None) not in dispatcher.calls
+
+
+def test_gate_keeps_lowp_layers_serial():
+    dispatcher = _RecordingDispatcher()
+    dispatcher.group_min_tokens = 4096
+    layer = _layer(dispatcher)
+    layer._lowp = object()  # the quant cache is shared module state the two streams would race
+    assert EPMoELayerBase._use_two_chunk(layer, _FakeCudaFlat(), num_topk=2) == (False, False)
+    assert ("ensure", None) not in dispatcher.calls
+
+
+def test_gate_nonreentrant_first_pass_is_serial_and_replays_serial():
+    dispatcher = _RecordingDispatcher()
+    dispatcher.group_min_tokens = 4096
+    layer = _layer(dispatcher)
+    flat = _FakeCudaFlat()
+    scope = RecomputeScope()
+
+    # Grad-enabled inside a scope: the non-reentrant first pass — serial, no ensure, slot records False.
+    with scope:
+        assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
+        assert scope._slots[(id(layer), "two_chunk")][0]["enabled"] is False
+        assert ("ensure", None) not in dispatcher.calls
+    dispatcher.calls.clear()
+    with scope:
+        assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
+    assert ("ensure", None) not in dispatcher.calls

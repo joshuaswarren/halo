@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Two-chunk DeepEP overlap hides each half's all-to-all under the other's expert GEMMs"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Every DeepEP dispatch and combine in the MoE layer was synchronous, so the all-to-all sat on the critical path beside idle SMs. The EP span now runs as two token chunks, the second on a side CUDA stream: chunk B's dispatch overlaps chunk A's expert GEMMs and chunk A's combine overlaps chunk B's, and the autograd engine gives the backward the same stream split. The capacity all-reduce also carries the group-minimum tokens/rank so every rank takes or skips the split together, and each chunk owns its dispatch handle and recompute slot. Per-token math is unchanged; outputs and gradients agree up to grouped-GEMM tiling order, not bit-for-bit."
+description: "Every DeepEP dispatch and combine in the MoE layer was synchronous, so the all-to-all sat on the critical path beside idle SMs. The EP span now runs as two token chunks, the second on a side CUDA stream: chunk B's dispatch overlaps chunk A's expert GEMMs and chunk A's combine overlaps chunk B's, and the autograd engine gives the backward the same stream split. The capacity all-reduce also carries the group-minimum tokens/rank so every rank takes or skips the split together, and each chunk owns its dispatch handle and recompute slot. Per-token math is unchanged; outputs and gradients agree up to grouped-GEMM tiling order, not bit-for-bit. The same branch pipelines the weight-sync push: Shard(0) dense params gather in one all-gather per ~1 GiB batch instead of one per param, and the next batch's gather is issued on a side stream while the previous one drains."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -162,4 +162,4 @@ limitations: ""     # free form: where it does not help, what it costs, what you
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-weight-sync-ep2"}
+extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

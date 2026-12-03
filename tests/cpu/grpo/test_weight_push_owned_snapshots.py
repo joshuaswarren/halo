@@ -194,16 +194,27 @@ def test_shard0_full_tensors_trim_padding_and_keep_rank_order(monkeypatch):
     assert torch.equal(full, expected), "rows must come out in group-rank order, padding trimmed"
 
 
-def _shard0_params(model, mesh, monkeypatch):
-    """Point lora_folded_data at a DTensor per param — param.data assignment would unwrap the DTensor."""
-    dts = {id(param): _dt(param.data, mesh) for param in model.parameters()}
-    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts[id(param)])
+class _DTParam:
+    """A param stand-in whose ``.data`` is a ``Shard(0)`` DTensor — assigning a DTensor to a real
+    ``nn.Parameter``'s ``.data`` unwraps it, so the batch-path tests feed these through a stub
+    ``_dense_params``."""
+
+    def __init__(self, data):
+        self.data = data
+
+
+def _shard0_stubs(model, mesh, monkeypatch):
+    """Feed ``_send_dense_weights`` stub params whose ``.data`` is a Shard(0) DTensor; folds pass it through."""
+    dts = {name: _dt(param.data, mesh) for name, param in model.named_parameters()}
+    stubs = {name: _DTParam(dt) for name, dt in dts.items()}
+    monkeypatch.setattr(wp, "_dense_params", lambda m, ep_layers: iter(stubs.items()))
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: param.data)
     return dts
 
 
 def test_dense_push_batches_shard0_into_one_gather(mesh1, monkeypatch):
     model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
-    dts = _shard0_params(model, mesh1, monkeypatch)
+    dts = _shard0_stubs(model, mesh1, monkeypatch)
     calls = []
     monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: (calls.append(t.numel()), t)[1])
     forwarder = _RecordingForwarder()
@@ -211,13 +222,13 @@ def test_dense_push_batches_shard0_into_one_gather(mesh1, monkeypatch):
     assert len(calls) == 1, f"{len(calls)} collects ran, expected one batched gather"
     assert [kwargs["owned"] for _, _, kwargs in forwarder.sent] == [True] * len(forwarder.sent)
     sent = {name: t for name, t, _ in forwarder.sent}
-    for name, param in model.named_parameters():
-        assert torch.equal(sent[name], dts[id(param)].to_local()), f"{name} changed on the wire"
+    for name, dt in dts.items():
+        assert torch.equal(sent[name], dt.to_local()), f"{name} changed on the wire"
 
 
 def test_dense_push_splits_batches_at_the_chunk_cap(mesh1, monkeypatch):
     model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
-    _shard0_params(model, mesh1, monkeypatch)
+    _shard0_stubs(model, mesh1, monkeypatch)
     monkeypatch.setattr(wp, "WEIGHT_SYNC_CHUNK_BYTES", 80)
     calls = []
     monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: (calls.append(t.numel()), t)[1])
@@ -231,11 +242,34 @@ def test_dense_push_splits_batches_at_the_chunk_cap(mesh1, monkeypatch):
 def test_dense_push_serial_fallback_between_batches(mesh1, monkeypatch):
     lin, plain = nn.Linear(8, 8), nn.Linear(4, 4)
     model = nn.Sequential(lin, plain)
-    dts = {id(lin.weight): _dt(lin.weight.data, mesh1), id(lin.bias): _dt(lin.bias.data, mesh1)}
-    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: dts.get(id(param), param.data))
+    stubs = [
+        ("0.weight", _DTParam(_dt(lin.weight.data, mesh1))),
+        ("0.bias", _DTParam(_dt(lin.bias.data, mesh1))),
+        ("1.weight", plain.weight),
+        ("1.bias", plain.bias),
+    ]
+    monkeypatch.setattr(wp, "_dense_params", lambda m, ep_layers: iter(stubs))
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: param.data)
     monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: t)
     forwarder = _RecordingForwarder()
     _send_dense_weights(model, {}, forwarder, {})
     names = [name for name, _, _ in forwarder.sent]
     assert names == ["0.weight", "0.bias", "1.weight", "1.bias"], "send order must stay param order"
     assert forwarder.sent[-1][2]["owned"] is False, "the plain param still aliases its live weight"
+
+
+def test_dense_push_starts_a_fresh_batch_after_a_dtype_boundary(mesh1, monkeypatch):
+    # N2: a dtype that mismatches the open batch closes it but the param itself is still batchable — it
+    # must start the next batch, not fall to a serial gather.
+    w_a = _dt(torch.randn(4, 4, dtype=torch.float32), mesh1)
+    w_b = _dt(torch.randn(4, 4, dtype=torch.float64), mesh1)
+    w_c = _dt(torch.randn(4, 4, dtype=torch.float64), mesh1)
+    stubs = [("a", _DTParam(w_a)), ("b", _DTParam(w_b)), ("c", _DTParam(w_c))]
+    monkeypatch.setattr(wp, "_dense_params", lambda m, ep_layers: iter(stubs))
+    monkeypatch.setattr(wp, "lora_folded_data", lambda param, folds: param.data)
+    calls = []
+    monkeypatch.setattr(wp, "all_gather_cat", lambda t, dim, group, ws: (calls.append(t.numel()), t)[1])
+    forwarder = _RecordingForwarder()
+    _send_dense_weights(nn.Linear(1, 1), {}, forwarder, {})
+    assert calls == [16, 32], calls  # {a} alone on fp32, then {b, c} share one fp64 gather
+    assert [name for name, _, _ in forwarder.sent] == ["a", "b", "c"]

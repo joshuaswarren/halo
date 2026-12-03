@@ -20,7 +20,7 @@ largest single share of step time at ep8 — sat on the critical path with the S
 span as two token chunks (the DeepSeek dual-batch shape): chunk B's dispatch all-to-all is issued right after
 chunk A's, then chunk A's expert GEMMs run while B's transfer is in flight, and A's combine likewise hides
 under B's expert compute. The autograd engine replays each chunk's backward on its own stream, so the same
-overlap covers the backward pass. Three guardrails keep it exact: the split gate reads the group-minimum
+overlap covers the backward pass. Three guardrails bound it: the split gate reads the group-minimum
 tokens/rank that the capacity all-reduce now also carries, so every rank of a dispatch group takes or skips
 the split together and the a2a peers always pair; each chunk owns its dispatch handle and recompute slot; and
 the arena is sized on the full token count before the split, so each chunk's dispatch is inside its bound. The
@@ -28,6 +28,12 @@ decision is cached in the checkpoint's recompute scope so a recompute replays it
 collective, and layers on the lowp expert kernels (a shared quant cache the two streams would race) plus
 non-reentrant-checkpoint first passes keep the serial span. Per-token math is unchanged; outputs and grads
 agree up to grouped-GEMM tiling order, not bit-for-bit.
+
+The branch also pipelines the weight-sync push: ``Shard(0)`` dense params gather in one ``all_gather`` per
+~1 GiB batch instead of one serialized ``full_tensor()`` each, and the next batch's gather is issued on a
+side stream while the previous one drains, so the gather overlaps the sends and the broadcast the client
+runs. Only ``Shard(0)`` params whose global dim-0 divides the mesh and whose dtype matches the batch join a
+batch — everything else keeps the serial path, so the bytes on the wire are unchanged.
 
 ## Result
 

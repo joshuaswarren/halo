@@ -342,12 +342,13 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        if self._use_two_chunk(flat, experts.shape[1]):
+        two_chunk, capacity_ensured = self._use_two_chunk(flat, experts.shape[1])
+        if two_chunk:
             combined = self._dispatch_compute_combine_two_chunk(flat, experts, weights, input_dtype)
         else:
             with self._perf("ep.dispatch"):
                 recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
-                    flat, experts, weights, owner=self
+                    flat, experts, weights, owner=self, ensured=capacity_ensured
                 )
 
             with self._perf("ep.expert_compute"):
@@ -365,11 +366,14 @@ class EPMoELayerBase(
 
         return combined
 
-    def _use_two_chunk(self, flat: torch.Tensor, num_topk: int) -> bool:
-        """Whether this forward runs the EP span as two token chunks on parallel streams. Uniform across the
-        dispatch group — a rank that splits while a peer stays serial leaves the peer's second all-to-all
-        unmatched, so the gate reads the group-minimum tokens/rank that the capacity ensure's all-reduce just
-        computed, not the local count.
+    def _use_two_chunk(self, flat: torch.Tensor, num_topk: int) -> tuple[bool, bool]:
+        """Whether this forward runs the EP span as two token chunks on parallel streams, and whether the
+        gate already ensured the buffer's capacity (so whichever dispatch runs can skip its own ensure —
+        under HALO_EP_CAPACITY_DEDUP=0 that second ensure is another all-reduce plus a .tolist() sync).
+
+        The split decision is uniform across the dispatch group — a rank that splits while a peer stays
+        serial leaves the peer's second all-to-all unmatched, so the gate reads the group-minimum
+        tokens/rank that the capacity ensure's all-reduce just computed, not the local count.
 
         Inside a checkpoint the first pass writes its decision into the recompute scope's ``two_chunk`` slot
         and the recompute replays it — deciding again would re-run ``_ensure_buffer``, a collective the
@@ -378,24 +382,27 @@ class EPMoELayerBase(
         autograd nodes would sit in the graph the checkpoint discards at recompute, holding DeepEP handles
         and side-stream tensors across the whole forward — the recompute replays the same ``False`` slot."""
         if not (_TWO_CHUNK_ENABLED and flat.is_cuda) or self.dispatcher.ep_size <= 1:
-            return False
+            return False, False
         # The lowp kernels keep quantized-weight operands in shared module-level caches; chunk B's side-stream
         # GEMM could read a cache line chunk A's stream is still filling, so lowp layers stay serial.
         if self._lowp is not None:
-            return False
+            return False, False
         scope = active_recompute_scope()
         slot = scope.slot(self, "two_chunk") if scope is not None else None
         if scope is not None and scope.is_recompute:
-            return slot["enabled"]
+            # The dispatch this pass feeds replays its own slot before any ensure, so the flag is unused.
+            return slot["enabled"], False
+        ensured = False
         if scope is not None and torch.is_grad_enabled():
             enabled = False  # non-reentrant first pass, per the docstring
         else:
             self.dispatcher._ensure_buffer(flat.shape[0], num_topk)
+            ensured = True
             min_tokens = self.dispatcher.group_min_tokens
             enabled = min_tokens is not None and min_tokens >= _TWO_CHUNK_MIN_TOKENS
         if slot is not None:
             slot["enabled"] = enabled
-        return enabled
+        return enabled, ensured
 
     def _dispatch_compute_combine_two_chunk(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
