@@ -348,7 +348,10 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    allowed = {"logit_scale"} if transform.logit_scale is not None else set()
+    if transform.softcap is not None:
+        allowed.add("logit_softcap")
+    return allowed
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):

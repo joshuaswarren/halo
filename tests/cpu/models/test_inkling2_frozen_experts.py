@@ -16,7 +16,9 @@ from halo.callbacks.model_flops import estimate_rank_flops
 from halo.configs.parallelism_arguments import reject_frozen_experts_without_peft_adapters
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, frozen_bank_families
+from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.entrypoints import script
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel import whole_model
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
@@ -102,6 +104,62 @@ def test_frozen_layer_is_the_upstream_block_on_the_dequantized_weights(quant_for
     actual.backward(cotangent)
     assert ref_tokens.grad.abs().max() > 1e-2
     torch.testing.assert_close(layer_tokens.grad, ref_tokens.grad, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("quant_format", FORMATS)
+def test_a_prefetched_bank_enters_the_layer_without_a_forward_dequantize(quant_format, monkeypatch):
+    """The side-stream prefetch lands on ``_prefetched_bank_weights``: the expert GEMMs then consume those tensors
+    (each once) instead of dequantizing, and the block still equals the dequantized-weight reference."""
+    reference, frozen = _dequantized_and_frozen(quant_format, torch.float32)
+    layer = EPInkling2MoELayer(frozen, single_process_ep_config(E))
+    stash = {name: layer.build_frozen_bank(name).dequantize_linear() for name in layer._frozen_formats}
+
+    def prefetch(_device):
+        layer._prefetched_bank_weights = dict(stash)
+        layer._prefetched_bank_stream = None
+        layer._prefetched_bank_synced = set()  # no side stream on CPU: nothing to wait on
+
+    monkeypatch.setattr(layer, "_prefetch_frozen_bank_weights", prefetch)
+    calls = []
+    dequantize = FrozenExpertBank.dequantize_linear
+    monkeypatch.setattr(
+        FrozenExpertBank,
+        "dequantize_linear",
+        lambda self, *args, **kwargs: calls.append(1) or dequantize(self, *args, **kwargs),
+    )
+
+    tokens = _tokens(torch.float32)
+    torch.testing.assert_close(layer(tokens), reference(tokens), rtol=1e-5, atol=1e-6)
+    assert not calls and layer._prefetched_bank_weights is None
+
+
+def test_each_consumer_stream_waits_on_the_prefetch_once(monkeypatch):
+    """A multi-chunk EP step can read the prefetched banks from more than one stream: each distinct stream id waits
+    on the side stream exactly once — a one-shot synced flag would drop the second chunk's ordering edge."""
+    waits = []
+
+    class Stream:
+        def __init__(self, stream_id):
+            self.cuda_stream = stream_id
+
+        def wait_stream(self, other):
+            waits.append((self.cuda_stream, other.cuda_stream))
+
+    side = Stream(9)
+    weight = SimpleNamespace(is_cuda=True, device=None, record_stream=lambda stream: None)
+    host = SimpleNamespace(
+        _prefetched_bank_weights={"gate_up_proj": weight},
+        _prefetched_bank_stream=side,
+        _prefetched_bank_synced=set(),
+    )
+    first, second = Stream(1), Stream(2)
+    currents = iter((first, second, first))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: next(currents))
+
+    for _ in range(3):
+        assert EPFrozenBankMixin._prefetched_bank_weight(host, "gate_up_proj") is weight
+    assert waits == [(1, 9), (2, 9)]
+    assert host._prefetched_bank_synced == {1, 2}
 
 
 @pytest.mark.parametrize("quant_format", FORMATS)
