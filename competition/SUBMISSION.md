@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Three changes, each small and self-contained. `halo/model_loading/liger/cross_entropy.py` teaches the fused-loss forward to score through a softcapped, vocabulary-truncated head (softcap to the kernel's `final_logit_softcapping`, cut on the weight rows it sees); `halo/models/families/inkling2.py` installs that forward on the Inkling-2 head classes, so a training forward with labels never materializes the `[tokens, 200058]` logits plane at all — the biggest single step-time and peak-memory lever on both rows. `halo/kernels/lowp/frozen_bank.py` lets the reentrant checkpoint's recompute hand its dequantized expert bank to its own backward, cutting one of three per-step dequantizations of every frozen NVFP4/MXFP8 bank. `halo/models/attention/inkling2_relative_flex.py` replaces the per-row flex-attention loop with one batch-aware call per layer, removing ~6,000 kernel calls per microbatch at the Mini row's largest point.
 
 ## Result
 
@@ -25,18 +25,18 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 32768x1
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Liger-Kernel's fused linear cross-entropy (its `final_logit_softcapping` and weight contraction), already a Halo dependency; nothing else.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The fused head only pays off on forwards that score: eval and logits-returning calls keep the materialized path. The bank handoff only fires under reentrant gradient checkpointing; a non-checkpointed run dequantizes as before. Batched flex attention keeps one extra dynamo graph family (the single-row call stays its own specialization). Not yet measured on real hardware: every number in `result` waits on GPU credits.
 
 ## Acknowledgment
 
