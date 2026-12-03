@@ -396,6 +396,7 @@ class EPMoELayerBase(
         self._prefetched_bank_weights = weights
         self._prefetched_bank_stream = side
         self._prefetched_bank_synced = set()
+
     def _use_two_chunk(self, flat: torch.Tensor, num_topk: int) -> tuple[bool, bool]:
         """Whether this forward runs the EP span as two token chunks on parallel streams, and whether the
         gate already ensured the buffer's capacity (so whichever dispatch runs can skip its own ensure —
