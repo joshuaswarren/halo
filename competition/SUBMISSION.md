@@ -21,8 +21,10 @@ submits separately. The stack:
 
 - **CPU data-prep** (opt-cpu-prep): batch-level text processing off the per-sample path.
 - **Inkling-2 SFT** (opt-inkling): softcap/truncated-vocab scoring through Liger's fused linear
-  cross-entropy, frozen-bank dequant reuse under checkpoint recompute, one batched flex-attention call per
-  layer, and the ``gate_up`` bank dequantized on a side stream beside the dispatch all-to-all.
+  cross-entropy with byte-budgeted row chunks (upstream's default shards a 200k-vocab head into ~64 skinny
+  GEMMs that fall to sm80 split-K on Blackwell), frozen-bank dequant reuse under checkpoint recompute, one
+  batched flex-attention call per layer, and the ``gate_up`` bank dequantized on a side stream beside the
+  dispatch all-to-all.
 - **Gemma-4 SFT** (opt-gemma): Liger family-spec coverage for the A4B hybrid.
 - **Fused LoRA DPO/SMPO** (opt-lora-fused): chunked preference logps and self-distillation loss paths.
 - **Nemotron hybrid-dense SFT** (opt-hybrid-dense): hybrid dense/MoE family support.
