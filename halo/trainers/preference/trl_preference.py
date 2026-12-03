@@ -154,7 +154,7 @@ class TRLPreferenceMixin(HiddenStateForwardMixin, ReferenceLogpsMixin):
         never builds (``use_weighting``, ``compute_metrics``, ``preprocess_logits_for_metrics``) refuse
         it the same way."""
         if (
-            getattr(self.args, "use_weighting", False)
+            getattr(getattr(self, "args", None), "use_weighting", False)
             or getattr(self, "compute_metrics", None) is not None
             or getattr(self, "preprocess_logits_for_metrics", None) is not None
         ):
