@@ -226,8 +226,16 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
+    custom = op_kwargs.pop("custom_operation", None)
+    if custom is not None:
+        # A map-equivalent writer (e.g. the shard-parallel text tokenizer): it receives the collective's own
+        # num_proc/load_from_cache_file/cache_file_name kwargs and must produce the same rows.
+        work = lambda **kwargs: custom(fn, dataset, **kwargs)  # noqa: E731
+    else:
+        work = lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs)  # noqa: E731
+
     return coordinated_dataset_operation(
-        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
+        work,
         dataset=dataset,
         operation_name=operation_name,
         num_proc=num_proc,

@@ -26,6 +26,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.fast_tokenize import text_map_operation
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
@@ -263,7 +264,12 @@ def tokenize_dataset(
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
         # Text rows map in batches: one backend encode_batch call per batch, not one HF __call__ per row.
-        **({"batched": True} if config.mode == "text" else {}),
+        # The shard-parallel writer produces the same rows without datasets.map's per-batch IPC/cast overhead.
+        **(
+            {"batched": True, "custom_operation": functools.partial(text_map_operation, text_field=config.text_field)}
+            if config.mode == "text"
+            else {}
+        ),
     )
     tokenized = _drop_rejected_rows(
         tokenized,

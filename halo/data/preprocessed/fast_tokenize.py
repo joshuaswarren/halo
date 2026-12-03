@@ -1,0 +1,127 @@
+"""Shard-parallel text tokenization that bypasses ``datasets.map`` orchestration.
+
+``Dataset.map(num_proc=N)`` pays per-batch pickle IPC plus a Python->Arrow cast per
+writer batch; on this workload that machinery is ~85% of the stage. The fast path
+forks one worker per contiguous input shard, runs the shared
+:func:`~halo.data.pipeline.text_rows.build_text_batch_processor` on each slice, and
+writes per-shard Arrow files that the parent concatenates in order — identical row
+values and order, so ``batch_digests`` match the mapped output bit for bit.
+
+Entry point :func:`text_map_operation` satisfies the ``operation_fn`` contract of
+:func:`~halo.data.pipeline.coordinated_map.coordinated_dataset_operation`
+(``num_proc``/``load_from_cache_file``/``cache_file_name`` kwargs), so the
+collective's cache keying, rank-first publishing and follower num_proc division all
+apply unchanged.
+"""
+
+import logging
+import multiprocessing as mp
+import os
+import tempfile
+
+import numpy as np
+import pyarrow as pa
+from datasets import Dataset
+
+logger = logging.getLogger(__name__)
+
+# Worker state, installed in the parent before the fork pool spawns: forked
+# children inherit it copy-on-write, so nothing big ever crosses a pickle.
+_DATASET = None
+_PROCESSOR = None
+_TEXT_FIELD = None
+_SHARD_DIR = None
+
+
+def _list_column(rows, item_type):
+    """A ``list<item_type>`` column matching the item width datasets' cast infers for it."""
+    lens = np.asarray([len(v) for v in rows], dtype=np.int64)
+    offsets = np.concatenate(([0], np.cumsum(lens)))
+    values = np.concatenate([np.asarray(v, dtype=np.int64) for v in rows])
+    if offsets[-1] < np.iinfo(np.int32).max:
+        offsets = offsets.astype(np.int32)
+    return pa.ListArray.from_arrays(pa.array(offsets), pa.array(values).cast(item_type))
+
+
+def _tokenize_shard(bounds):
+    """Tokenize ``dataset[start:end)`` into one Arrow IPC file; returns (path, rows)."""
+    start, end = bounds
+    table = _DATASET.data.slice(start, end - start)
+    texts = table.column(_TEXT_FIELD).to_pylist()
+    out_ids, out_mask = [], []
+    step = 4000
+    for i in range(0, len(texts), step):
+        batch = _PROCESSOR({_TEXT_FIELD: texts[i : i + step]})
+        out_ids.extend(batch["input_ids"])
+        out_mask.extend(batch["attention_mask"])
+    # datasets' cast infers list<int32> for token ids and list<int8> for the compact mask.
+    ids_arr = _list_column(out_ids, pa.int32())
+    mask_arr = _list_column(out_mask, pa.int8())
+    shard_table = pa.table({"input_ids": ids_arr, "attention_mask": mask_arr})
+    path = os.path.join(_SHARD_DIR, f"shard-{start:07d}.arrow")
+    with pa.ipc.new_stream(path, shard_table.schema) as writer:
+        writer.write_table(shard_table)
+    return path, len(texts)
+
+
+def text_map_operation(
+    processor,
+    dataset: Dataset,
+    text_field: str,
+    *,
+    num_proc: int | None,
+    load_from_cache_file: bool,
+    cache_file_name: str,
+) -> Dataset:
+    """A ``datasets.map``-equivalent write into ``cache_file_name`` via forked shard workers."""
+    if load_from_cache_file and cache_file_name and os.path.exists(cache_file_name):
+        return Dataset.from_file(cache_file_name)
+    n = len(dataset)
+    if n == 0:
+        empty = pa.table(
+            {
+                "input_ids": pa.ListArray.from_arrays(pa.array([0]), pa.array([], type=pa.int32())),
+                "attention_mask": pa.ListArray.from_arrays(pa.array([0]), pa.array([], type=pa.int8())),
+            }
+        )
+        with pa.ipc.new_stream(cache_file_name, empty.schema) as writer:
+            writer.write_table(empty)
+        return Dataset.from_file(cache_file_name)
+    workers = max(1, min(num_proc or 1, n))
+    bounds = [
+        (i * n // workers, (i + 1) * n // workers) for i in range(workers) if i * n // workers < (i + 1) * n // workers
+    ]
+    try:
+        with tempfile.TemporaryDirectory(prefix="halo-fast-tok-") as shard_dir:
+            global _DATASET, _PROCESSOR, _TEXT_FIELD, _SHARD_DIR
+            _DATASET, _PROCESSOR, _TEXT_FIELD, _SHARD_DIR = dataset, processor, text_field, shard_dir
+            try:
+                if len(bounds) == 1:
+                    shards = [_tokenize_shard(b) for b in bounds]
+                else:
+                    ctx = mp.get_context("fork")
+                    with ctx.Pool(len(bounds)) as pool:
+                        shards = pool.map(_tokenize_shard, bounds)
+            finally:
+                _DATASET = _PROCESSOR = _TEXT_FIELD = _SHARD_DIR = None
+            shards.sort()
+            with pa.ipc.new_stream(
+                cache_file_name,
+                pa.ipc.open_stream(shards[0][0]).schema,
+            ) as writer:
+                for path, _ in shards:
+                    with pa.ipc.open_stream(path) as reader:
+                        writer.write_table(reader.read_all())
+        return Dataset.from_file(cache_file_name)
+    except Exception:
+        # Any fast-path surprise falls back to the plain datasets.map the collective would have run.
+        logger.warning("fast text tokenization failed; falling back to datasets.map", exc_info=True)
+        return dataset.map(
+            processor,
+            batched=True,
+            batch_size=4000,
+            num_proc=num_proc,
+            load_from_cache_file=load_from_cache_file,
+            cache_file_name=cache_file_name,
+            remove_columns=list(dataset.column_names),
+        )
