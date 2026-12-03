@@ -38,21 +38,23 @@ class CapacityScope:
         # the outermost opens a scope, and so does each one that follows another inside it.
         self.open_forwards = 0
         self.nested_forward_ended = False
-        # id(group) -> (group, generation, top_k, capacity). The group is held because its id is the
-        # key, which the allocator could otherwise recycle onto a rebuilt group.
-        self._entries: dict[int, tuple[object, int, int, int]] = {}
+        # id(group) -> (group, generation, top_k, capacity, min_tokens). The group is held because its id is the
+        # key, which the allocator could otherwise recycle onto a rebuilt group. min_tokens is the group-low
+        # tokens/rank the same all-reduce carried, kept so a split-path gate decided on it is uniform per rank.
+        self._entries: dict[int, tuple[object, int, int, int, int]] = {}
 
     def bump(self) -> None:
         self.generation += 1
 
-    def lookup(self, group_id: int, top_k: int) -> int | None:
+    def lookup(self, group_id: int, top_k: int) -> tuple[int, int] | None:
+        """The cached ``(capacity, min_tokens)`` for this group and generation, else ``None``."""
         entry = self._entries.get(group_id)
         if entry is None or entry[1] != self.generation or entry[2] != top_k:
             return None
-        return entry[3]
+        return entry[3], entry[4]
 
-    def store(self, group, group_id: int, top_k: int, capacity: int) -> None:
-        self._entries[group_id] = (group, self.generation, top_k, capacity)
+    def store(self, group, group_id: int, top_k: int, capacity: int, min_tokens: int) -> None:
+        self._entries[group_id] = (group, self.generation, top_k, capacity, min_tokens)
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""

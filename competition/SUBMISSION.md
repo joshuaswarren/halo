@@ -7,22 +7,23 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-gpt-oss
 - Model: openai/gpt-oss-20b
-- Category (optimization tracks): weight-sync
-- Reference row (optimization tracks): gpt-oss-20b-weight-sync-ep2
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): gpt-oss-20b-sft-ep8
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: @joshuaswarren
-- Branch of the public fork that holds the final code: opt-core
+- Branch of the public fork that holds the final code: opt-ep-overlap
 
 ## What changed and why
 
-The weight push sent every tensor to the client as unowned, so ``snapshot_to_sync_device`` copied each gathered
-``full_tensor()`` and each EP expert assembly a second time before buffering it for broadcast. The forwarder now
-carries an ``owned`` flag from the send site through to the client: a contiguous tensor the push itself made —
-a DTensor gather, a LoRA fold, a hand-sliced TP gather, an engine-loaded buffer that had to be materialized —
-becomes the snapshot directly. Tensors that still alias a live weight, an unfolded plain param or an
-unmaterialized buffer, keep the copy, so no buffered weight can be rewritten by a later optimizer step. The
-result is one full-size device copy less per pushed tensor on the forwarding rank, inside the sync's measured
-span, with the pushed bytes unchanged.
+Every DeepEP ``dispatch`` and ``combine`` in the EP MoE layer ran synchronously, so the all-to-all — the
+largest single share of step time at ep8 — sat on the critical path with the SMs idle. The layer now runs the
+span as two token chunks (the DeepSeek dual-batch shape): chunk B's dispatch all-to-all is issued right after
+chunk A's, then chunk A's expert GEMMs run while B's transfer is in flight, and A's combine likewise hides
+under B's expert compute. The autograd engine replays each chunk's backward on its own stream, so the same
+overlap covers the backward pass. Three guardrails keep it exact: the split gate reads the group-minimum
+tokens/rank that the capacity all-reduce now also carries, so every rank of a dispatch group takes or skips
+the split together and the a2a peers always pair; each chunk owns its dispatch handle and recompute slot; and
+the arena is sized on the full token count before the split, so each chunk's dispatch is inside its bound.
 
 ## Result
 
@@ -43,9 +44,11 @@ Nothing.
 
 ## Limits
 
-Helps only the push itself, not rollout or training time. Costs nothing on paths that must copy: any tensor
-still aliasing a live weight keeps its snapshot. Not yet measured on hardware; the parity argument is by
-construction (the adopted tensor is byte-identical to the one the copy would have staged).
+Applies to EP rows only (no-op dispatcher and the legacy buffer take the serial path unchanged), and helps
+only where the all-to-all is a real share of the span — at seq=1k the split gate may leave the serial path
+on. Costs one extra dispatch/combine call pair and one output cat per MoE layer. Not yet measured on
+hardware; the parity argument is by construction (every token's routed rows are computed and summed
+identically — the split changes only which all-to-all carries which tokens).
 
 ## Acknowledgment
 
