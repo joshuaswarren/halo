@@ -4,6 +4,8 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
+import logging
 from collections.abc import Callable
 
 import torch
@@ -20,6 +22,10 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+from halo.log import warn_once
+
+logger = logging.getLogger(__name__)
+_warned: set = set()
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -105,6 +111,162 @@ _LOSS_UTILS_NN = _AttributeOverride(
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    patch_ce_stats_readback()
+
+
+def _ce_forward_one_readback(
+    _input,
+    target,
+    weight,
+    ignore_index,
+    lse_square_scale,
+    label_smoothing,
+    reduction,
+    softcap,
+    return_z_loss,
+    return_token_accuracy=False,
+    return_predicted_tokens=False,
+):
+    """``liger_kernel.ops.cross_entropy.cross_entropy_forward`` with its mask statistics taken in one ``tolist``
+    instead of an ``.item()`` per quantity (three host syncs each step on gpt-oss-ep2). Identical numerics: the same
+    sum/min/max/weight sums, read in fp64 so integer counts stay exact."""
+    ops = _liger_ops_cross_entropy()
+    assert isinstance(return_z_loss, bool)
+    assert isinstance(return_token_accuracy, bool)
+    assert isinstance(return_predicted_tokens, bool)
+
+    BT, V = _input.shape
+    n_rows = BT
+    BLOCK_SIZE = min(ops.MAX_FUSED_SIZE, ops.triton.next_power_of_2(V))
+
+    loss_1d = torch.zeros(n_rows, dtype=_input.dtype, device=_input.device)
+    z_loss_1d = torch.zeros(n_rows, dtype=_input.dtype, device=_input.device) if return_z_loss else None
+    token_accuracy_1d = (
+        torch.zeros(n_rows, dtype=torch.float32, device=_input.device) if return_token_accuracy else None
+    )
+    predicted_tokens_1d = (
+        torch.full((n_rows,), -1, dtype=torch.int64, device=_input.device) if return_predicted_tokens else None
+    )
+
+    target_mask = target != ignore_index
+    masked_target = target * target_mask
+    stats = [
+        target_mask.sum().to(torch.float64),
+        masked_target.max().to(torch.float64),
+        masked_target.min().to(torch.float64),
+    ]
+    if weight is not None:
+        assert weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {weight.shape}"
+        assert torch.is_floating_point(weight), (
+            f"If given, weight has to be a Tensor of floating point dtype. Got: {weight.dtype}"
+        )
+        stats.extend(
+            [
+                torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum().to(torch.float64),
+                weight.sum().to(torch.float64),
+            ]
+        )
+    readback = torch.stack(stats).tolist()
+
+    n_non_ignore = int(readback[0])
+    assert readback[1] < V, f"Target {readback[1]} is out of bounds. Expected < {V}"
+    assert readback[2] >= 0, f"Target {readback[2]} is out of bounds. Expected >= 0"
+    sum_non_ignore_weight = readback[3] if weight is not None else n_non_ignore
+    weight_sum = readback[4] if weight is not None else 0.0
+    if weight is not None and weight.stride(-1) != 1:
+        weight = weight.contiguous()
+
+    if _input.stride(-1) != 1:
+        _input = _input.contiguous()
+    if target.stride(-1) != 1:
+        target = target.contiguous()
+
+    # num_warps mirrors upstream: Blackwell bf16/fp16 -> 8, Hopper/earlier and fp32 -> 32, ROCm -> 16.
+    if ops.is_hip():
+        ce_num_warps = 16
+    else:
+        is_blackwell = ops.infer_device_arch().startswith("blackwell")
+        ce_num_warps = 8 if (_input.element_size() == 2 and is_blackwell) else 32
+
+    ops.liger_cross_entropy_kernel[(n_rows,)](
+        X_ptr=_input,
+        X_stride=_input.stride(-2),
+        Y_ptr=target,
+        Y_stride=target.stride(-1),
+        weight_ptr=weight,
+        loss_ptr=loss_1d,
+        z_loss_ptr=z_loss_1d,
+        loss_stride=loss_1d.stride(-1),
+        token_accuracy_ptr=token_accuracy_1d,
+        token_accuracy_stride=token_accuracy_1d.stride(-1) if return_token_accuracy else 0,
+        predicted_tokens_ptr=predicted_tokens_1d,
+        predicted_tokens_stride=predicted_tokens_1d.stride(-1) if return_predicted_tokens else 0,
+        n_cols=V,
+        n_non_ignore=n_non_ignore,
+        sum_non_ignore_weight=sum_non_ignore_weight,
+        ignore_index=ignore_index,
+        weight_sum=weight_sum,
+        lse_square_scale=lse_square_scale,
+        label_smoothing=label_smoothing,
+        reduction=reduction,
+        softcap=softcap,
+        RETURN_Z_LOSS=return_z_loss,
+        RETURN_TOKEN_ACCURACY=return_token_accuracy,
+        RETURN_PREDICTED_TOKENS=return_predicted_tokens,
+        BLOCK_SIZE=BLOCK_SIZE,
+        HAS_WEIGHT=weight is not None,
+        HAS_SOFTCAPPING=softcap is not None,
+        HAS_GRADIENTS=_input.requires_grad,
+        num_warps=ce_num_warps,
+    )
+
+    if reduction == "none":
+        loss = loss_1d
+        z_loss = z_loss_1d if return_z_loss else None
+        token_accuracy = token_accuracy_1d if return_token_accuracy else None
+    else:
+        loss = torch.sum(loss_1d)
+        z_loss = torch.sum(z_loss_1d) if return_z_loss else None
+        token_accuracy = torch.sum(token_accuracy_1d) / n_non_ignore if return_token_accuracy else None
+    predicted_tokens = predicted_tokens_1d if return_predicted_tokens else None
+    return loss, z_loss, token_accuracy, predicted_tokens, _input
+
+
+def _liger_ops_cross_entropy():
+    from liger_kernel.ops import cross_entropy
+
+    return cross_entropy
+
+
+def patch_ce_stats_readback() -> None:
+    """Swap Liger's ``cross_entropy_forward`` for the one-readback version; idempotent, and skipped when upstream
+    drifts off the signature this copy reproduces (0.8.x)."""
+    ops = _liger_ops_cross_entropy()
+    if getattr(ops.cross_entropy_forward, "_halo_one_readback", False):
+        return
+    params = list(inspect.signature(ops.cross_entropy_forward).parameters)
+    if params != [
+        "_input",
+        "target",
+        "weight",
+        "ignore_index",
+        "lse_square_scale",
+        "label_smoothing",
+        "reduction",
+        "softcap",
+        "return_z_loss",
+        "return_token_accuracy",
+        "return_predicted_tokens",
+    ]:
+        warn_once(
+            logger,
+            _warned,
+            "liger_ce_readback",
+            "liger_kernel cross_entropy_forward signature changed; skipping halo's single-readback patch.",
+        )
+        return
+    _ce_forward_one_readback._halo_one_readback = True
+    ops.cross_entropy_forward = _ce_forward_one_readback
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
