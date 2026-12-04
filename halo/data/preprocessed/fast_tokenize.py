@@ -18,6 +18,7 @@ import logging
 import multiprocessing as mp
 import os
 import tempfile
+import time
 
 import numpy as np
 import pyarrow as pa
@@ -61,22 +62,30 @@ def _list_column(rows, item_type):
 
 def _tokenize_shard(bounds):
     """Tokenize ``dataset[start:end)`` into one Arrow IPC file; returns (path, rows)."""
+    t0 = time.monotonic()
     start, end = bounds
     table = _DATASET.data.slice(start, end - start)
     texts = table.column(_TEXT_FIELD).to_pylist()
+    t1 = time.monotonic()
     out_ids, out_mask = [], []
     step = 4000
     for i in range(0, len(texts), step):
         batch = _PROCESSOR({_TEXT_FIELD: texts[i : i + step]})
         out_ids.extend(batch["input_ids"])
         out_mask.extend(batch["attention_mask"])
+    t2 = time.monotonic()
     # datasets' cast infers list<int32> for token ids and list<int8> for the compact mask.
     ids_arr = _list_column(out_ids, pa.int32())
     mask_arr = _list_column(out_mask, pa.int8())
     shard_table = pa.table({"input_ids": ids_arr, "attention_mask": mask_arr})
     path = os.path.join(_SHARD_DIR, f"shard-{start:07d}.arrow")
+    t3 = time.monotonic()
     with pa.ipc.new_stream(path, shard_table.schema) as writer:
         writer.write_table(shard_table)
+    logger.info(
+        f"fast-tok shard {start}:{end}: pylist {t1 - t0:.2f}s proc {t2 - t1:.2f}s "
+        f"arrow {t3 - t2:.2f}s write {time.monotonic() - t3:.2f}s"
+    )
     return path, len(texts)
 
 

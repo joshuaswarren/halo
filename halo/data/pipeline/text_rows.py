@@ -163,7 +163,8 @@ def _finish_text_ids(
         if len(ids) > cap:
             ids = ids[:cap]
     if add_eos:
-        ids = ids + [eos_id]
+        # ids is a fresh per-row list from the encoder: append in place rather than copy it.
+        ids.append(eos_id)
     # A packed artifact drops attention_mask before packing, so a one-element [1] marker (truthy for
     # is_valid_example, still a list<int64> column) replaces a full-length mask that is only serialized then deleted.
     return {"input_ids": ids, "attention_mask": [1] if compact_mask else [1] * len(ids)}
