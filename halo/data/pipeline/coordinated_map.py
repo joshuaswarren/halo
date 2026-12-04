@@ -21,6 +21,7 @@ from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.pipeline.fast_pack import pack_map_operation
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -226,8 +227,16 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
+    custom = op_kwargs.pop("custom_operation", None)
+    if custom is not None:
+        # A map-equivalent writer (e.g. the shard-parallel text tokenizer): it receives the collective's own
+        # num_proc/load_from_cache_file/cache_file_name kwargs and must produce the same rows.
+        work = lambda **kwargs: custom(fn, dataset, **kwargs)  # noqa: E731
+    else:
+        work = lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs)  # noqa: E731
+
     return coordinated_dataset_operation(
-        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
+        work,
         dataset=dataset,
         operation_name=operation_name,
         num_proc=num_proc,
@@ -459,9 +468,14 @@ def coordinated_pack(
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
-        )
+        try:
+            return pack_map_operation(
+                documents, _TRL_PACKERS[strategy], _PACK_BATCH_ROWS, seq_length, **operation_kwargs
+            )
+        except Exception:
+            return batch_starts.with_format("arrow").map(
+                pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+            )
 
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
