@@ -26,26 +26,26 @@ def _fwd_kernel(
     weight_ptr,
     out_ptr,
     rstd_ptr,
-    hidden,
     eps,
+    HIDDEN: tl.constexpr,
     OFFSET: tl.constexpr,
     HAS_W: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # With w_eff = offset + weight (offset 1 normalizes unscaled), out = x * rstd * w_eff, all in fp32.
     row = tl.program_id(0).to(tl.int64)
-    base = row * hidden
+    base = row * HIDDEN
     squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
+    for start in range(0, HIDDEN, BLOCK):
         cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
+        in_col = cols < HIDDEN
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         squares += x * x
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
+    rstd = tl.rsqrt(tl.sum(squares, axis=0) / HIDDEN + eps)
     tl.store(rstd_ptr + row, rstd)
-    for start in range(0, hidden, BLOCK):
+    for start in range(0, HIDDEN, BLOCK):
         cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
+        in_col = cols < HIDDEN
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + cols, mask=in_col & HAS_W, other=0.0).to(tl.float32)
         tl.store(out_ptr + base + cols, (x * rstd * (OFFSET + w)).to(out_ptr.dtype.element_ty), mask=in_col)
@@ -58,27 +58,27 @@ def _bwd_kernel(
     weight_ptr,
     rstd_ptr,
     dx_ptr,
-    hidden,
+    HIDDEN: tl.constexpr,
     OFFSET: tl.constexpr,
     HAS_W: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # With y = r * x * w_eff and r = rsqrt(mean(x^2) + eps): dx = r * dy * w_eff - x * r^3 * mean(dy * w_eff * x).
     row = tl.program_id(0).to(tl.int64)
-    base = row * hidden
+    base = row * HIDDEN
     rstd = tl.load(rstd_ptr + row)
     dot = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
+    for start in range(0, HIDDEN, BLOCK):
         cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
+        in_col = cols < HIDDEN
         grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + cols, mask=in_col & HAS_W, other=0.0).to(tl.float32)
         dot += grad * (OFFSET + w) * x
-    coefficient = rstd * rstd * rstd * tl.sum(dot, axis=0) / hidden
-    for start in range(0, hidden, BLOCK):
+    coefficient = rstd * rstd * rstd * tl.sum(dot, axis=0) / HIDDEN
+    for start in range(0, HIDDEN, BLOCK):
         cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
+        in_col = cols < HIDDEN
         grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + cols, mask=in_col & HAS_W, other=0.0).to(tl.float32)
@@ -96,8 +96,8 @@ class _FusedRMSNorm(torch.autograd.Function):
         rstd = torch.empty(flat.shape[0], device=x.device, dtype=torch.float32)
         # A weightless norm reads a dummy weight vector at offset 1, so w_eff is 1.
         _fwd_kernel[(flat.shape[0],)](
-            flat, flat if weight is None else weight, out, rstd, hidden, eps,
-            OFFSET=1.0 if weight is None else offset, HAS_W=weight is not None, BLOCK=_block(hidden),
+            flat, flat if weight is None else weight, out, rstd, eps,
+            HIDDEN=hidden, OFFSET=1.0 if weight is None else offset, HAS_W=weight is not None, BLOCK=_block(hidden),
         )  # fmt: skip
         ctx.save_for_backward(flat, weight, rstd)
         ctx.offset = offset
@@ -111,8 +111,8 @@ class _FusedRMSNorm(torch.autograd.Function):
         grad = grad_out.reshape(-1, hidden).contiguous()
         dx = torch.empty_like(x)
         _bwd_kernel[(x.shape[0],)](
-            grad, x, x if weight is None else weight, rstd, dx, hidden,
-            OFFSET=1.0 if weight is None else ctx.offset, HAS_W=weight is not None, BLOCK=_block(hidden),
+            grad, x, x if weight is None else weight, rstd, dx,
+            HIDDEN=hidden, OFFSET=1.0 if weight is None else ctx.offset, HAS_W=weight is not None, BLOCK=_block(hidden),
         )  # fmt: skip
         dweight = None
         if weight is not None and ctx.needs_input_grad[1]:
@@ -128,8 +128,6 @@ class _FusedRMSNorm(torch.autograd.Function):
 def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float, offset: float = 0.0) -> torch.Tensor:
     """``x * rsqrt(mean(x^2) + eps) * (offset + weight)`` in fp32 stored in ``x``'s dtype, for a last-dim ``weight``;
     a ``None`` weight normalizes without scaling, as the weightless norms do."""
-    if not x.is_cuda:
-        raise ValueError("the fused RMS norm runs on CUDA only")
     if weight is not None and weight.numel() != x.shape[-1]:
         raise ValueError(f"an RMS norm takes a {x.shape[-1]}-wide weight, got {tuple(weight.shape)}")
     return _FusedRMSNorm.apply(x, weight, eps, offset)

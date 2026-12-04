@@ -20,7 +20,9 @@ import torch.nn.functional as F
 from halo.kernels.rms_norm import fused_rms_norm
 
 findings = []
-for x_dtype, tolerance in ((torch.float32, 1e-4), (torch.bfloat16, 5e-3)):
+# The interpreter's reduction emulation flips a step of the output dtype more often than the GPU's, so the probe
+# holds bf16 looser than the on-device test does.
+for x_dtype, tolerance in ((torch.float32, 1e-4), (torch.bfloat16, 1.5e-2)):
     for weight_dtype in (torch.float32, torch.bfloat16):
         torch.manual_seed(0)
         eps = 1e-6
