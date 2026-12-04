@@ -24,7 +24,6 @@ def _rows_by_group_kernel(
     b_ptr,
     out_ptr,
     offs_ptr,
-    tile_end_ptr,
     n_cols,
     stride_am,
     stride_ak,
@@ -35,28 +34,28 @@ def _rows_by_group_kernel(
     stride_on,
     DEPTH: tl.constexpr,
     N_GROUPS: tl.constexpr,
-    SEARCH_STEPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """``out[rows of g] = a[rows of g] @ b[g]``. Program ``(n, m)`` takes column tile ``n`` and row tile ``m`` of the
-    flattened per-group tile list (``tile_end`` its inclusive scan); programs past the last tile exit."""
+    groups' row tiles laid end to end; programs past the last tile exit. Each program builds that tile list from the
+    group ends itself, so the caller launches nothing before it."""
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
-    if pid_m >= tl.load(tile_end_ptr + N_GROUPS - 1):
+    gs = tl.arange(0, BLOCK_G)
+    g_ok = gs < N_GROUPS
+    ends = tl.load(offs_ptr + gs, mask=g_ok, other=0).to(tl.int32)
+    starts = tl.load(offs_ptr + gs - 1, mask=g_ok & (gs > 0), other=0).to(tl.int32)
+    tile_end = tl.cumsum((ends - starts + BLOCK_M - 1) // BLOCK_M, 0)
+    if pid_m >= tl.max(tile_end, 0):
         return
-    lo = 0
-    hi = N_GROUPS - 1
-    for _ in tl.static_range(SEARCH_STEPS):
-        mid = (lo + hi) // 2
-        right = tl.load(tile_end_ptr + mid) <= pid_m
-        lo = tl.where(right, mid + 1, lo)
-        hi = tl.where(right, hi, mid)
-    group = lo
-    first_tile = tl.where(group > 0, tl.load(tile_end_ptr + group - 1, mask=group > 0, other=0), 0)
-    group_start = tl.where(group > 0, tl.load(offs_ptr + group - 1, mask=group > 0, other=0), 0)
-    group_end = tl.load(offs_ptr + group)
+    # The tile's group is the first whose tiles end past it; an empty group adds no tile.
+    group = tl.sum((tile_end <= pid_m).to(tl.int32), 0)
+    first_tile = tl.sum(tl.where(gs == group - 1, tile_end, 0), 0)
+    group_start = tl.sum(tl.where(gs == group, starts, 0), 0)
+    group_end = tl.sum(tl.where(gs == group, ends, 0), 0)
 
     rows = group_start + (pid_m - first_tile) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -139,8 +138,6 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
     if n_rows == 0 or n_cols == 0:
         return out
     row_tile, col_tile, k_tile, stages = _WIDE if wide else (_ROW_TILE, _COL_TILE, _K_TILE, _STAGES)
-    starts = torch.cat([offs.new_zeros(1), offs[:-1]])
-    tile_end = torch.cumsum((offs - starts + row_tile - 1) // row_tile, 0, dtype=torch.int32)
     # At most one partial tile per group beyond the full ones.
     grid = (triton.cdiv(n_cols, col_tile), triton.cdiv(n_rows, row_tile) + n_groups)
     _rows_by_group_kernel[grid](
@@ -148,14 +145,13 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
         mat_b,
         out,
         offs,
-        tile_end,
         n_cols,
         *mat_a.stride(),
         *mat_b.stride(),
         *out.stride(),
         DEPTH=depth,
         N_GROUPS=n_groups,
-        SEARCH_STEPS=max(1, (n_groups - 1).bit_length()),
+        BLOCK_G=triton.next_power_of_2(n_groups),
         BLOCK_M=row_tile,
         BLOCK_N=col_tile,
         BLOCK_K=k_tile,
