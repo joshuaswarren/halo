@@ -133,7 +133,7 @@ def _fused_shard(bounds):
         f"fused shard {start}:{end}: proc {t1 - t0:.2f}s write {time.monotonic() - t1:.2f}s "
         f"packed={packed_path is not None}"
     )
-    return start, tok_path, packed_path, len(valid) - sum(valid)
+    return start, end, tok_path, packed_path, len(valid) - sum(valid)
 
 
 def _repack_filtered(
@@ -215,19 +215,19 @@ def fused_text_pack_operation(
             # is ready, so the concat overlaps the still-running workers. Optimistic: a
             # rejected row anywhere discards the file and falls into the repack path.
             nonlocal n_invalid, writer, cursor
-            n_invalid += res[3]
+            n_invalid += res[4]
             done[res[0]] = res
             while cursor in done:
                 r = done.pop(cursor)
                 results.append(r)
                 cursor = r[1]
-                if r[2] is not None:
-                    with pa.ipc.open_stream(r[2]) as reader:
+                if r[3] is not None:
+                    with pa.ipc.open_stream(r[3]) as reader:
                         if writer is None:
                             writer = pa.ipc.new_stream(tmp, reader.schema)
                         for batch in reader:
                             writer.write_batch(batch)
-                    os.remove(r[2])
+                    os.remove(r[3])
 
         published = False
         try:
@@ -243,6 +243,10 @@ def fused_text_pack_operation(
                 writer.close()
                 writer = None
             if n_invalid == 0:
+                if len(results) != len(bounds) or any(r[3] is None for r in results):
+                    raise RuntimeError(
+                        f"fused pack consumed {len(results)}/{len(bounds)} shards; refusing to publish"
+                    )
                 os.replace(tmp, cache_file_name)  # a partial cache file can never be read back
                 published = True
         finally:
@@ -258,7 +262,7 @@ def fused_text_pack_operation(
             "repacking the filtered tokenized split"
         )
         return _repack_filtered(
-            [r[1] for r in results],
+            [r[2] for r in results],
             shard_dir,
             n,
             n_invalid,

@@ -3,11 +3,13 @@
 ``coordinated_pack`` — on a clean corpus (in-memory pack per aligned block) and under rejections
 (a dropped row shifts every later pack boundary, so the filtered repack runs instead)."""
 
+import pytest
 from datasets import Dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, coordinated_pack, resolve_map_num_proc
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.fused_text_pack import _aligned_balanced_bounds
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_and_pack_dataset, tokenize_dataset
@@ -55,6 +57,16 @@ def _two_stage(dataset, tokenizer, config):
 
 
 class TestFusedPack:
+    @pytest.fixture(autouse=True)
+    def _no_silent_fallback(self, monkeypatch):
+        # tokenize_and_pack_dataset falls back to the two-stage pipeline on any fused-path
+        # error — identical rows, invisible failure. Break the fallback so each test proves
+        # the fused path itself published the rows.
+        def boom(*args, **kwargs):
+            raise AssertionError("fused path fell back to the two-stage pipeline")
+
+        monkeypatch.setattr(tokenization, "tokenize_dataset", boom)
+
     def test_matches_two_stage_clean(self):
         tokenizer, config = _tokenizer(), _config()
         dataset = _corpus(2 * _PACK_BATCH_ROWS + 200)
