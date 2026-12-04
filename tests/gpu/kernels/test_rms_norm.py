@@ -17,11 +17,12 @@ def _eager(x, weight, eps):
 
 
 def _run(fused, x0, weight, eps, weights):
-    weight.grad = None
+    if weight is not None:
+        weight.grad = None
     x = x0.clone().requires_grad_(True)
     out = fused_rms_norm(x, weight, eps) if fused else _eager(x, weight, eps)
     (out * weights).sum().backward()
-    return out.detach(), x.grad.clone(), None if weight.grad is None else weight.grad.clone()
+    return out.detach(), x.grad.clone(), None if weight is None else weight.grad.clone()
 
 
 def test_matches_the_eager_norm():
