@@ -27,6 +27,7 @@ from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
+from tests.common.fake_cuda import CudaLike
 from tests.common.flex_sliding import no_device_check
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -427,6 +428,28 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("capability", "dtype", "expected"),
+    [
+        ((12, 0), torch.bfloat16, "sm120"),
+        ((12, 0), torch.float16, "sm120"),
+        ((10, 0), torch.bfloat16, "16-bit"),
+        ((9, 0), torch.bfloat16, "16-bit"),
+        ((12, 0), torch.float32, None),
+    ],
+)
+def test_compute_capability_12_takes_its_forward_tile(monkeypatch, capability, dtype, expected):
+    """The 128x128 forward tile measured on an RTX PRO 6000; every other GPU keeps the backward-only options, and fp32
+    the defaults."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    options = kernel._kernel_options(torch.zeros(1, dtype=dtype).as_subclass(CudaLike))
+    named = {id(kernel._SM120_KERNEL_OPTIONS): "sm120", id(kernel._KERNEL_OPTIONS): "16-bit", id(None): None}
+    assert named[id(options)] == expected
+    if expected == "sm120":
+        assert options == {**kernel._KERNEL_OPTIONS, "fwd_BLOCK_M": 128, "fwd_BLOCK_N": 128, "fwd_num_warps": 8,
+                           "fwd_num_stages": 1}  # fmt: skip
 
 
 if __name__ == "__main__":

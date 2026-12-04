@@ -34,6 +34,26 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Compute capability 12.x's forward tile (RTX PRO 6000, RTX 50-series): 128x128 on eight warps, one stage. At Inkling-2-
+# Mini's widths and 8,192 tokens a full-attention layer's forward and backward take 24.1 ms against 26.5 with the
+# defaults, a 1,024-window layer's 8.7 against 9.3 (HF job 6b122d049a452457e1869e7c); no backward option moved either.
+_SM120_KERNEL_OPTIONS = {
+    **_KERNEL_OPTIONS,
+    "fwd_BLOCK_M": 128,
+    "fwd_BLOCK_N": 128,
+    "fwd_num_warps": 8,
+    "fwd_num_stages": 1,
+}
+
+
+def _kernel_options(query: torch.Tensor) -> dict | None:
+    """The options of a call on ``query``: the defaults for fp32, the 16-bit tiles elsewhere, with 12.x's forward."""
+    if query.dtype == torch.float32:
+        return None
+    if query.is_cuda and torch.cuda.get_device_capability(query.device)[0] == 12:
+        return _SM120_KERNEL_OPTIONS
+    return _KERNEL_OPTIONS
+
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -222,7 +242,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=_kernel_options(query),
             )
             outputs.append(out)
             normalizers.append(aux.lse)
