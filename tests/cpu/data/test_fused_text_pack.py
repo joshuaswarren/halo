@@ -78,7 +78,8 @@ class TestFusedPack:
 class TestAlignedBounds:
     def test_interior_cuts_land_on_pack_boundaries(self):
         dataset = _corpus(4 * _PACK_BATCH_ROWS + 137)
-        bounds = _aligned_balanced_bounds(dataset, "text", workers=4, n=len(dataset), align=_PACK_BATCH_ROWS)
+        # Bounds come back heaviest-first for the pool's dispatch; sorting restores row order.
+        bounds = sorted(_aligned_balanced_bounds(dataset, "text", workers=4, n=len(dataset), align=_PACK_BATCH_ROWS))
         assert bounds[0][0] == 0 and bounds[-1][1] == len(dataset)
         assert all(start % _PACK_BATCH_ROWS == 0 for start, _ in bounds)
         assert all(end % _PACK_BATCH_ROWS == 0 or end == len(dataset) for _, end in bounds)

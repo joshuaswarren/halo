@@ -69,14 +69,16 @@ def fused_pack_cache_file_name(dataset: Dataset, config, tokenizer, split_name: 
 def _aligned_balanced_bounds(
     dataset: Dataset, text_field: str, workers: int, n: int, align: int
 ) -> list[tuple[int, int]]:
-    """Byte-balanced contiguous bounds snapped to ``align``-row boundaries, so each shard holds whole pack blocks."""
-    lengths = pc.utf8_length(dataset.data.column(text_field)).to_numpy()
+    """Byte-balanced contiguous bounds snapped to ``align``-row boundaries, so each shard holds whole pack blocks,
+    returned heaviest-first: dispatching the longest shard at t=0 shrinks the makespan tail to the lightest's span."""
+    lengths = pc.binary_length(dataset.data.column(text_field)).fill_null(0).to_numpy()
     cum = np.concatenate(([0], np.cumsum(lengths.astype(np.int64))))
     tasks = min(workers * 5, max(n // align, 1))
     interior = np.searchsorted(cum, np.linspace(0, cum[-1], tasks + 1)[1:-1], side="left")
     interior = np.clip(np.round(interior / align).astype(np.int64) * align, 0, n)
     cuts = np.unique(np.concatenate(([0], interior, [n])))
-    return [(int(cuts[i]), int(cuts[i + 1])) for i in range(len(cuts) - 1)]
+    order = np.argsort(-np.diff(cum[cuts]))  # LPT order; each shard's rows still carry their global start
+    return [(int(cuts[i]), int(cuts[i + 1])) for i in order]
 
 
 def _write_stream(path: str, table: pa.Table) -> None:
@@ -207,7 +209,7 @@ def fused_text_pack_operation(
             else:
                 ctx = mp.get_context("fork")
                 with ctx.Pool(workers) as pool:
-                    results = pool.map(_fused_shard, bounds)
+                    results = list(pool.imap_unordered(_fused_shard, bounds))
         finally:
             _DATASET = _PROCESSOR = _TEXT_FIELD = _PACKER = _SEQ_LENGTH = _BATCH_ROWS = _SHARD_DIR = None
         results.sort()
