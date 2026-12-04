@@ -88,7 +88,11 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 ### Memory: chunked log-probs
 
-The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
+The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions) and [packed rows](#packed-rows). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
+
+### Packed rows
+
+A collated batch left-pads its prompts and right-pads its completions, so every layer runs over the widest row. On a varlen backend (`flash_attention_2`, `flash_attention_3`, `flash_attention_4` or Inkling2's relative flex) the training forward instead packs the batch's real tokens into one flattened row, with each row's positions restarting at 0 so it scores as it does alone. There is no switch: it turns on when `packs_training_rows` (`halo/trainers/grpo/offline/offline_rules.py`) accepts the model and the layout, and the chunked head can score the family. That moves every forward onto the [chunked scorer](#memory-chunked-log-probs) and its fp32 head. The padded path stays under CP, PP or EP, on a dense backend (`sdpa`, `eager`), and for any model `reject_unpackable_model` refuses: the [row-position families](#row-positions), multi-document linear attention, or live sinks off FA4. Packing follows the policy's training mode, so a live reference scored inside the step packs too, and a separate `ref_model` must pass the same check. Eval forwards take the chunked scorer over the padded batch.
 
 ### MoE balancing
 

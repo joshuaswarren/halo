@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -68,6 +69,7 @@ from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
+    packs_training_rows,
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
@@ -205,6 +207,7 @@ class OfflineGRPOTrainer(
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
         if self.ref_model is not None and args.disable_dropout:
             disable_dropout_in_model(self.ref_model)
+        self._configure_row_packing(model, self.ref_model, parallelism_config)
         callbacks = self._with_min_log_prob_scheduler(args, model, callbacks)
 
         super().__init__(
@@ -224,6 +227,26 @@ class OfflineGRPOTrainer(
             **dist_kwargs,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
+
+    def _configure_row_packing(self, model, ref_model, parallelism_config) -> None:
+        """Score the loss forward's rows packed (:func:`packs_training_rows`) through the chunked head, which then
+        scores every forward; a family whose head the chunked sweep cannot reproduce keeps the padded full-logits
+        path. A live reference model packs alongside, inside the same training step, so it must pass too."""
+        if not all(
+            packs_training_rows(parallelism_config, m, effective_attn_implementation(m.config))
+            for m in (model, ref_model)
+            if m is not None
+        ):
+            return
+        try:
+            self._resolve_output_embedding(model)
+        except (ValueError, TypeError) as exc:
+            logger.info(f"Offline GRPO keeps padded rows: the chunked head cannot score this model ({exc}).")
+            return
+        self._packs_microbatches = True
+        self._use_chunked_grpo_logprobs = True
+        if is_global_main_process():
+            logger.info("Offline GRPO packs each micro-batch's rows into one varlen backbone call.")
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
