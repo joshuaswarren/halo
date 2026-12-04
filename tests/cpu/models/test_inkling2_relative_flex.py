@@ -205,6 +205,22 @@ def test_an_uncached_forward_builds_no_dense_relative_distance():
     assert all(d.shape == (LENGTH, LENGTH) and d.untyped_storage().nbytes() == d.element_size() for d in seen)
 
 
+def test_the_compact_logits_come_head_major():
+    """``[batch, heads, q_len, rel_extent]`` in memory order, the order the attention's gradient comes back in: a
+    transposed product would copy that gradient whole in backward."""
+    bias_cls = inkling2_modeling.Inkling2RelativePositionBias
+    patched, emitted = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        emitted.append(patched(self, hidden_states, relative_distance, position_ids))
+        return emitted[-1]
+
+    model = _model()
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 1, LENGTH))
+    assert emitted and all(logits.shape[2] == LENGTH and logits.is_contiguous() for logits in emitted)
+
+
 def test_the_eager_bias_rebuilds_the_distances_upstream_builds():
     model = _model()
     input_ids = _ids(model, 2, LENGTH)
