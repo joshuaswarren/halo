@@ -317,8 +317,8 @@ an active adapter that trains holds, less the weights its variant keeps frozen, 
 
 `build_peft_model` replaces PEFT's LoRA `Linear.forward` (`halo/models/peft_lora_linear.py`). For one active vanilla
 adapter over a frozen `nn.Linear` base on CUDA, it runs the layer as one autograd function.
-`addmm(base, h, B.T, alpha=scaling)` adds the scaled adapter output to the base in the GEMM epilogue, and the
-backward's `addmm(lora_dx, grad, W)` adds the base's input gradient to the adapter's. PEFT spends a scaling multiply
+`base.addmm_(h, B.T, alpha=scaling)` adds the scaled adapter output to the base in the GEMM epilogue, and the
+backward's `lora_dx.addmm_(grad, W)` adds the base's input gradient to the adapter's. PEFT spends a scaling multiply
 and an add over every `[tokens, out]` output, both again in backward, and an add of the two input gradients.
 
 - **Dtypes.** The base must be at the states' dtype. The adapters may be too, or they may be PEFT's default fp32
@@ -332,10 +332,12 @@ and an add over every `[tokens, out]` output, both again in backward, and an add
   layers), adapter biases, `fan_in_fan_out`, CPU states, DTensor weights and any other autocast dtype keep PEFT's
   forward.
 
-One gate projection at Muse Glimmer's shape (6656 to 19968, r64, dropout 0.1, bf16 adapters, frozen base) takes
-13.26 ms forward and backward at 8,192 tokens against PEFT's 13.93 on one RTX PRO 6000 (HF job
-`6b1260d69a452457e186e15b`). That job's GPU test holds the output and every gradient to PEFT's with dropout, under a
-non-reentrant checkpoint, and with upcast adapters under bf16 autocast.
+One gate projection at Muse Glimmer's shape, as `muse-glimmer-30b-sft-lora-1gpu` runs it (6656 to 19968, r64,
+TRL's 0.05 dropout, a bf16 base with fp32 adapters under bf16 autocast), takes 11.90 ms forward and backward at 8,192
+tokens against PEFT's 14.99 on one RTX PRO 6000 (HF job `6b127efeeac0109646adc534`). That job's GPU test holds the
+output and every gradient to PEFT's with dropout, under a non-reentrant checkpoint, and with upcast adapters under
+bf16 autocast. The epilogues run in place (`addmm_`) on buffers the function owns: out-of-place `addmm` first copies
+its whole C operand.
 
 ## Measured cost
 
