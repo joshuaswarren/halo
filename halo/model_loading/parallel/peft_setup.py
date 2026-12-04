@@ -300,6 +300,9 @@ def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> o
     ]:
         model_config.lora_target_modules = INCLUDE_LINEAR_LAYERS_SHORTHAND
     peft_config = get_peft_config(model_config)
+    # Every trainer builds its config here before any wrap; TRL's SFTTrainer wraps with its own get_peft_model.
+    if peft_config is not None:
+        patch_peft_lora_linear()
     if peft_config is not None and getattr(peft_config, "target_modules", None):
         reject_lora_targets_hidden_by_cp(model, peft_config)
         matched = lora_target_paths(model, peft_config)

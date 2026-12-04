@@ -8,7 +8,8 @@ from peft import LoraConfig, get_peft_model
 from peft.tuners.lora import layer as lora_layer
 from torch import nn
 
-from halo.model_loading.parallel.peft_setup import build_peft_model
+from halo.configs.script_arguments import ModelArguments
+from halo.model_loading.parallel.peft_setup import build_peft_config, build_peft_model
 from halo.models import peft_lora_linear
 from tests.common.fake_cuda import CudaLike
 
@@ -114,6 +115,14 @@ def test_everything_else_keeps_peft(change, monkeypatch):
         monkeypatch.setattr(torch, "is_autocast_enabled", lambda device_type: True)
         monkeypatch.setattr(torch, "get_autocast_dtype", lambda device_type: torch.bfloat16)
     assert _takes(layer, x) is None
+
+
+def test_the_peft_config_build_installs_the_patch(monkeypatch):
+    """The SFT route: the trainer wraps with TRL's own get_peft_model, after halo built the config."""
+    monkeypatch.setattr(lora_layer.Linear, "forward", peft_lora_linear.UPSTREAM_LORA_LINEAR_FORWARD)
+    model = nn.Sequential(nn.Linear(IN, OUT))
+    build_peft_config(model, ModelArguments(use_peft=True, lora_r=RANK, lora_target_modules=["0"]))
+    assert lora_layer.Linear.forward is peft_lora_linear._lora_linear_forward
 
 
 def test_the_peft_build_installs_the_patch(monkeypatch):
