@@ -203,19 +203,55 @@ def fused_text_pack_operation(
         global _DATASET, _PROCESSOR, _TEXT_FIELD, _PACKER, _SEQ_LENGTH, _BATCH_ROWS, _SHARD_DIR
         _DATASET, _PROCESSOR, _TEXT_FIELD = dataset, processor, text_field
         _PACKER, _SEQ_LENGTH, _BATCH_ROWS, _SHARD_DIR = packer, seq_length, batch_rows, shard_dir
+        results = []
+        n_invalid = 0
+        tmp = f"{cache_file_name}.tmp-{os.getpid()}"
+        writer = None
+        done = {}
+        cursor = 0
+
+        def consume(res):
+            # Append each packed shard to the final file as soon as the contiguous prefix
+            # is ready, so the concat overlaps the still-running workers. Optimistic: a
+            # rejected row anywhere discards the file and falls into the repack path.
+            nonlocal n_invalid, writer, cursor
+            n_invalid += res[3]
+            done[res[0]] = res
+            while cursor in done:
+                r = done.pop(cursor)
+                results.append(r)
+                cursor = r[1]
+                if r[2] is not None:
+                    with pa.ipc.open_stream(r[2]) as reader:
+                        if writer is None:
+                            writer = pa.ipc.new_stream(tmp, reader.schema)
+                        for batch in reader:
+                            writer.write_batch(batch)
+                    os.remove(r[2])
+
+        published = False
         try:
             if len(bounds) == 1:
-                results = [_fused_shard(b) for b in bounds]
+                for b in bounds:
+                    consume(_fused_shard(b))
             else:
                 ctx = mp.get_context("fork")
                 with ctx.Pool(workers) as pool:
-                    results = list(pool.imap_unordered(_fused_shard, bounds))
+                    for res in pool.imap_unordered(_fused_shard, bounds):
+                        consume(res)
+            if writer is not None:
+                writer.close()
+                writer = None
+            if n_invalid == 0:
+                os.replace(tmp, cache_file_name)  # a partial cache file can never be read back
+                published = True
         finally:
+            if writer is not None:
+                writer.close()
+            if not published and os.path.exists(tmp):
+                os.remove(tmp)
             _DATASET = _PROCESSOR = _TEXT_FIELD = _PACKER = _SEQ_LENGTH = _BATCH_ROWS = _SHARD_DIR = None
-        results.sort()
-        n_invalid = sum(r[3] for r in results)
-        if n_invalid == 0:
-            _concat_streams([r[2] for r in results], cache_file_name)
+        if published:
             return Dataset.from_file(cache_file_name)
         logger.warning(
             f"fused tokenize+pack: {n_invalid}/{n} rejected rows shift the pack-block boundaries; "
