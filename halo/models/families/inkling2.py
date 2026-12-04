@@ -15,6 +15,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.block_attention_residual import block_attention_residual
+from halo.kernels.inkling2_attention_elementwise import l2_clip, sigmoid_gate
 from halo.kernels.message_gate import message_gate_input, message_gate_mix
 from halo.kernels.short_convolution import short_convolution
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -43,6 +44,8 @@ _RESIDUAL_CLASSES = (
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Set on the forward's ``position_ids``: the log-position scale factors, by (alpha, floor).
+_LOG_SCALE_ATTR = "_inkling2_log_scale"
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -354,6 +357,120 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
+def _l2_clip_forward(upstream):
+    """The keys' L2 clip as one fused kernel pair on CUDA."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states):
+        if hidden_states.is_cuda:
+            return l2_clip(hidden_states, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The queries' and relative states' scaled L2 clip as one fused kernel pair on CUDA."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, position_ids=None):
+        if hidden_states.is_cuda:
+            return l2_clip(hidden_states, self.threshold, self.scale)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scale_factors(position_ids: torch.Tensor, alpha: float, floor: float) -> torch.Tensor:
+    """``1 + alpha * log(max((position + 1) / floor, 1))`` per position, fp32, cached on ``position_ids`` so the layers
+    and the checkpoint recompute of one forward share it."""
+    cache = getattr(position_ids, _LOG_SCALE_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _LOG_SCALE_ATTR, cache)
+    if (alpha, floor) not in cache:
+        cache[alpha, floor] = 1.0 + alpha * torch.log(((position_ids + 1).float() / floor).clamp(min=1.0))
+    return cache[alpha, floor]
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    """The log-position-scaled L2 clip as one fused kernel pair on CUDA: the clip rounded to the run dtype, then the
+    position's factor, as upstream's two modules round it."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, position_ids):
+        if hidden_states.is_cuda:
+            log_scale = self.log_scale
+            tau = _log_scale_factors(position_ids, log_scale.log_scaling_alpha, log_scale.log_scaling_n_floor)
+            return l2_clip(hidden_states, self.l2_clip.threshold, self.scale, tau.expand(hidden_states.shape[:-2]))
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """The attention output's sigmoid gate as one fused kernel pair on CUDA; both projections keep their own calls."""
+
+    @functools.wraps(upstream)
+    def forward(self, attn_output, hidden_states):
+        if attn_output.is_cuda:
+            return self.linear(sigmoid_gate(attn_output, self.gate_proj(hidden_states)))
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
+def _classes(name: str) -> tuple[type, ...]:
+    return (getattr(inkling2_modeling, f"Inkling2{name}"), getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"))
+
+
+def warm_attention_elementwise(model: nn.Module) -> None:
+    """Compile the fused L2 clips and output gate at load for each head width, scale and gate dtype the model's
+    attention layers have, over run-dtype states: so no layer's first call compiles mid-run."""
+    gates = [module for module in model.modules() if isinstance(module, _classes("GatedOutputProjection"))]
+    if not gates or gates[0].gate_proj.weight.device.type != "cuda":
+        return
+    device = gates[0].gate_proj.weight.device
+    run_dtype = model.get_input_embeddings().weight.dtype
+
+    def states(*shape, dtype=run_dtype):
+        return torch.zeros(1, 2, *shape, device=device, dtype=dtype, requires_grad=True)
+
+    scaled = {
+        (
+            *module.scale.shape,
+            module.scale.dtype,
+            module.scale.requires_grad,
+            isinstance(module, _classes("LogScaledL2Clip")),
+        )
+        for module in model.modules()
+        if isinstance(module, _classes("ScaledL2Clip") + _classes("LogScaledL2Clip"))
+    }
+    for heads, width, scale_dtype, trains, log_scaled in scaled:
+        scale = torch.ones(heads, width, device=device, dtype=scale_dtype, requires_grad=trains)
+        tau = torch.ones(1, 2, device=device) if log_scaled else None
+        l2_clip(states(heads, width), 1.0, scale, tau).float().sum().backward()
+    key_widths = {
+        module.head_dim
+        for module in model.modules()
+        if isinstance(module, _classes("KeyValueProjection")) and isinstance(module.norm, _classes("L2Clip"))
+    }
+    for width in key_widths:
+        l2_clip(states(1, width), 1.0).float().sum().backward()
+    for gate_dtype in {gate.gate_proj.weight.dtype for gate in gates}:
+        width = gates[0].gate_proj.out_features
+        sigmoid_gate(states(width), states(width, dtype=gate_dtype)).float().sum().backward()
+
+
+# (class name, forward factory, upstream parameters) of the elementwise ops fused on CUDA.
+_ELEMENTWISE_PATCHES = (
+    ("L2Clip", _l2_clip_forward, ("self", "hidden_states")),
+    ("ScaledL2Clip", _scaled_l2_clip_forward, ("self", "hidden_states", "position_ids")),
+    ("LogScaledL2Clip", _log_scaled_l2_clip_forward, ("self", "hidden_states", "position_ids")),
+    ("GatedOutputProjection", _gated_output_projection_forward, ("self", "attn_output", "hidden_states")),
+)
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -397,6 +514,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    for name, factory, parameters in _ELEMENTWISE_PATCHES:
+        upstream_forward = cls(name).forward
+        verify_upstream_parameters(upstream_forward, parameters, factory.__name__)
+        patch_layer_forward(cls(name), factory(upstream_forward))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -429,11 +550,12 @@ def warm_short_convolution(model: nn.Module) -> None:
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's, message gate's and short
-    convolution's load-time warm-ups."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's, message gate's, short
+    convolution's and attention elementwise ops' load-time warm-ups."""
     register_kernel_warmup(warm_block_attention_residual)
     register_kernel_warmup(warm_message_gate)
     register_kernel_warmup(warm_short_convolution)
+    register_kernel_warmup(warm_attention_elementwise)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
