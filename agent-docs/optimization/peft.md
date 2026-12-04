@@ -337,7 +337,13 @@ TRL's 0.05 dropout, a bf16 base with fp32 adapters under bf16 autocast), takes 1
 tokens against PEFT's 14.99 on one RTX PRO 6000 (HF job `6b127efeeac0109646adc534`). That job's GPU test holds the
 output and every gradient to PEFT's with dropout, under a non-reentrant checkpoint, and with upcast adapters under
 bf16 autocast. The epilogues run in place (`addmm_`) on buffers the function owns: out-of-place `addmm` first copies
-its whole C operand.
+its whole C operand. The backward takes the scaling through `addmm_`'s alpha and, on CUDA, writes upcast adapters' gradients in fp32
+straight from the GEMM (`out_dtype`), keeping the fp32 accumulation PEFT rounds through bf16.
+
+End to end with `compare.py` on one RTX PRO 6000, all checks passing: `qwen3-4b-sft-lora-1gpu` runs 2,919 to 3,105
+tokens/s per GPU at 1k (1.064x) and 6,597 to 7,213 at 8k (1.093x, HF job `6b128ee097152a0eced96fd5`), and
+`muse-glimmer-30b-sft-lora-1gpu` 1.031x at 1k and 1.066x at 8k (HF job `6b127fd0eac0109646adc7d5`). The 1k point of
+the Qwen row stays host-bound: its step spans about 500 ms with the GPU busy about 125.
 
 ## Measured cost
 
