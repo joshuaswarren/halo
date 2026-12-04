@@ -13,6 +13,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm import fused_rms_norm
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -84,6 +85,9 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
+        if hidden_states.is_cuda:
+            # The same fp32 normalize and weight multiply in one kernel, without the fp32 copies.
+            return fused_rms_norm(hidden_states, weight, eps)
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
