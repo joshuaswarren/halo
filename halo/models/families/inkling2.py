@@ -14,8 +14,12 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+<<<<<<< HEAD
 from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.message_gate import message_gate_input, message_gate_mix
+=======
+from halo.kernels.short_convolution import short_convolution
+>>>>>>> origin/opt-inkling-short-conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -276,12 +280,16 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 
 
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    """On CUDA without a cache, the fused kernel with the taps stopped at each document start; elsewhere, on a packed
+    row, the upstream convolution less the taps that reach into the previous document, and on a row holding one document
+    the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is None and self.conv1d.bias is None and hidden_states.is_cuda:
+            positions = self.document_positions[0] if taps else None
+            return short_convolution(hidden_states, self.conv1d.weight.squeeze(1), positions, conv_mask)
         if not taps:
             return upstream(
                 self,
@@ -397,11 +405,43 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def warm_short_convolution(model: nn.Module) -> None:
+    """Compile the fused short convolution's kernels at load for each width, tap count and trainability of the model's
+    convolutions, over run-dtype states, with and without document positions and a padding mask."""
+    convolutions = [
+        module
+        for module in model.modules()
+        if isinstance(
+            module, (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
+        )
+    ]
+    if not convolutions or convolutions[0].conv1d.weight.device.type != "cuda":
+        return
+    device = convolutions[0].conv1d.weight.device
+    run_dtype = model.get_input_embeddings().weight.dtype
+    signatures = {
+        (conv.conv1d.in_channels, conv.conv_kernel_size, conv.conv1d.weight.dtype, conv.conv1d.weight.requires_grad)
+        for conv in convolutions
+    }
+    for width, kernel_size, weight_dtype, trains in signatures:
+        weight = torch.zeros(width, kernel_size, device=device, dtype=weight_dtype, requires_grad=trains)
+        for positions in (None, torch.arange(3, device=device)):
+            for mask in (None, torch.ones(1, 3, device=device)):
+                hidden = torch.zeros(1, 3, width, device=device, dtype=run_dtype, requires_grad=True)
+                short_convolution(hidden, weight, positions, mask).float().sum().backward()
+
+
 def apply_inkling2_patches() -> None:
+<<<<<<< HEAD
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's and message gate's
     load-time warm-ups."""
     register_kernel_warmup(warm_block_attention_residual)
     register_kernel_warmup(warm_message_gate)
+=======
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused short convolution's load-time
+    warm-up."""
+    register_kernel_warmup(warm_short_convolution)
+>>>>>>> origin/opt-inkling-short-conv
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
