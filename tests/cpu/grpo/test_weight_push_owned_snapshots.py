@@ -273,3 +273,7 @@ def test_dense_push_starts_a_fresh_batch_after_a_dtype_boundary(mesh1, monkeypat
     _send_dense_weights(nn.Linear(1, 1), {}, forwarder, {})
     assert calls == [16, 32], calls  # {a} alone on fp32, then {b, c} share one fp64 gather
     assert [name for name, _, _ in forwarder.sent] == ["a", "b", "c"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

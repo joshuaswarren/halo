@@ -109,3 +109,7 @@ def test_pipeline_send_order_and_bytes_match_serial_reference(mesh1, monkeypatch
     for name, param in model.named_parameters():
         expected = dts[name].to_local() if name in dts else param.data
         assert torch.equal(sent[name], expected), f"{name} changed on the wire"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

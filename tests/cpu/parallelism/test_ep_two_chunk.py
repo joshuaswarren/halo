@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import types
 
+import pytest
 import torch
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
@@ -220,3 +221,7 @@ def test_gate_nonreentrant_first_pass_is_serial_and_replays_serial():
     with scope:
         assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
     assert ("ensure", None) not in dispatcher.calls
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

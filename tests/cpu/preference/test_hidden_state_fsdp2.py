@@ -136,3 +136,7 @@ def _smpo_worker(rank: int) -> None:
 )
 def test_hidden_state_sweep_gathers_and_reduce_scatters_under_fsdp2(worker):
     run_gloo_ranks(worker, WORLD)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

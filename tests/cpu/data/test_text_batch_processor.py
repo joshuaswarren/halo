@@ -101,3 +101,7 @@ class TestHasRejectedRows:
     )
     def test_scan(self, rows, expected):
         assert _has_rejected_rows(Dataset.from_list(rows)) is expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
