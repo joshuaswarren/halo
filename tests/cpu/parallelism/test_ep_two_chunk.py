@@ -161,6 +161,10 @@ def test_use_two_chunk_gate_requires_cuda_and_a_group_min():
     # ep_size <= 1 (noop dispatcher): never chunk.
     dispatcher.ep_size = 1
     assert EPMoELayerBase._use_two_chunk(layer, flat, num_topk=2) == (False, False)
+    # ep_size == 2 stays serial too: a 2-rank group sits inside one NVLink domain, so the split doubles
+    # fixed-latency dispatches with no inter-node transfer to hide (gemma4-ep2 4k measured 0.324x).
+    dispatcher.ep_size = 2
+    assert EPMoELayerBase._use_two_chunk(layer, _FakeCudaFlat(), num_topk=2) == (False, False)
 
 
 def test_gate_decides_and_reports_the_ensure_it_ran():

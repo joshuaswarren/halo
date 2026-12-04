@@ -412,7 +412,10 @@ class EPMoELayerBase(
         checkpoint's grad-enabled first pass keeps the serial span instead: its real dispatch/combine
         autograd nodes would sit in the graph the checkpoint discards at recompute, holding DeepEP handles
         and side-stream tensors across the whole forward — the recompute replays the same ``False`` slot."""
-        if not (_TWO_CHUNK_ENABLED and flat.is_cuda) or self.dispatcher.ep_size <= 1:
+        # ep2 keeps the serial span: a 2-rank dispatch group sits inside one NVLink domain, so the split doubles
+        # fixed-latency dispatches with no inter-node transfer to hide behind (gemma4-ep2 4k measured 0.324x
+        # two-chunk vs 1.000x serial, HF jobs 6b12380b / 6b124c88).
+        if not (_TWO_CHUNK_ENABLED and flat.is_cuda) or self.dispatcher.ep_size <= 2:
             return False, False
         # The lowp kernels keep quantized-weight operands in shared module-level caches; chunk B's side-stream
         # GEMM could read a cache line chunk A's stream is still filling, so lowp layers stay serial.
