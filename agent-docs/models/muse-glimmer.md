@@ -13,6 +13,16 @@ Per-axis support: the Muse Glimmer row of the [compatibility matrix](README.md#c
 
 The checkpoint's keys are the module paths, so no conversion mapping is involved. The release's drafter, `meta-models/Muse-Glimmer-30B-assistant` (`muse_glimmer_assistant`), is a separate checkpoint that reads five of the decoder's hidden states. Halo does not train it.
 
+## Kernels
+
+`apply_family_patches` installs the family's patches (`halo/models/families/muse_glimmer.py`), each with a load-time
+warm-up, so no kernel compiles mid-run. CPU states keep the upstream forwards.
+
+- **MLP.** On CUDA, `act_fn(gate) * up` runs on the fused GLU kernel pair the MoE layers use
+  (`halo/kernels/fused_glu.py`), one pass each way where the eager SiLU, product and backward take five. At the
+  release's widths and 8,192 tokens one MLP's forward and backward takes 35.6 ms against 36.2 on one RTX PRO 6000
+  (HF job `6b1259d2eac0109646ad6475`).
+
 ## Loading
 
 The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
