@@ -22,8 +22,9 @@ On Inkling-2-Mini, the base runs each layer as dozens of small eager ops on a Bl
 between them. The stack fuses the softcapped SwiGLU, the message gate, the block attention residual, the
 static and dynamic short convolutions, and the attention L2 clips and output gate into single kernel
 launches. The LM head scores through Liger's fused linear cross-entropy instead of materializing logits,
-FlexAttention runs a 128x128 cc12.x forward tile with head-major relative logits, and the frozen expert
-banks dequantize once per activation-checkpoint recompute and prefetch beside the expert dispatch.
+attention runs either FlexAttention on a 128x128 cc12.x forward tile with head-major relative logits or a
+fused banded relative-bias kernel, and the frozen expert banks dequantize once per activation-checkpoint
+recompute and prefetch beside the expert dispatch.
 
 The cross-row work cuts the per-step launch count and the host syncs that stall compute-bound rows: a
 multi-tensor fused AdamW launch on sm_90 and sm_120, a ``_foreach`` pass for fp32 params, dtype-grouped
@@ -37,18 +38,18 @@ two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
 
 Tokens per second per GPU on reference row inkling2-mini-sft-lora-1gpu, 25 steps after one discarded
 warm-up launch, 3 interleaved repeats per side, seed 42, on one RTX 6000 PRO. Geometric mean over the 7
-points both sides fit: 1,430.0 to 3,460.9, a gain of 2.4202 (+142.0%), every measured point outside noise
+points both sides fit: 1,425.0 to 3,870.7, a gain of 2.7162 (+171.6%), every measured point outside noise
 and every check (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passing on
 every repeat.
 
-- seq 1k, batch 1: 776.0 → 1,568.8; seq 1k, batch 8: 1,584.1 → 4,542.0
-- seq 2k, batch 1: 1,384.8 → 3,035.4; seq 2k, batch 5: 1,598.9 → 4,305.9
-- seq 4k, batch 1: 1,630.1 → 3,878.6; seq 4k, batch 2: 1,667.0 → 4,169.1
-- seq 8k, batch 1: 1,653.5 → 3,949.3
-- seq 16k, batch 1: does not fit on the base; the head runs it at 3,537.6
+- seq 1k, batch 1: 765.7 → 1,679.9; seq 1k, batch 8: 1,584.7 → 5,032.8
+- seq 2k, batch 1: 1,370.7 → 3,310.2; seq 2k, batch 5: 1,598.5 → 4,825.7
+- seq 4k, batch 1: 1,630.4 → 4,363.0; seq 4k, batch 2: 1,666.3 → 4,759.5
+- seq 8k, batch 1: 1,652.3 → 4,642.2
+- seq 16k, batch 1: does not fit on the base; the head runs it at 4,391.8
 - seq 32k, batch 1: fits on neither side
 
-Peak allocated memory falls on every shared point (84.2 to 61.5 GiB at seq 1k batch 8); the head's
+Peak allocated memory falls on every shared point (84.2 to 61.4 GiB at seq 1k batch 8); the head's
 16k fit is the memory win, not a rate comparison. The manifest's ``conditions`` and ``points`` fields
 carry the same numbers with the per-point memory, timing, and gradient-norm detail; the measured result
 JSON sits at ``competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json``.
