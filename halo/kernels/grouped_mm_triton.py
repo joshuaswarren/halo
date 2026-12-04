@@ -7,12 +7,15 @@ import torch
 import triton
 import triton.language as tl
 
-# Swept on an RTX PRO 6000 at Inkling-2-Mini's expert shapes (HF job 6b11e6639a452457e18639ef). At 64 rows per expert
-# on average the narrow tile runs 1.8x to 3.1x torch's per-group loop per projection; at 512 the wide one matches the
-# loop's GPU time without its launches and host syncs. Both share the row tile, so they share the tile map.
-_ROW_TILE, _K_TILE, _WARPS = 64, 64, 4
-_COL_TILE, _STAGES = 64, 4
-_WIDE_COL_TILE, _WIDE_STAGES = 256, 2
+# Swept on an RTX PRO 6000 at Inkling-2-Mini's expert shapes (HF jobs 6b11e6639a452457e18639ef and
+# 6b1223719a452457e18689b6).
+# At 64 rows per expert on average the narrow tile runs 1.8x to 3.1x torch's per-group loop per projection. At 512 the
+# wide one runs the four projections in 7.5 ms against the loop's 10.1, launched column tiles first: the column tiles
+# of one row tile run together and read its rows from L2, where row tiles first read every row block from memory once
+# per column tile. (row tile, column tile, depth tile, stages), all on four warps.
+_ROW_TILE, _COL_TILE, _K_TILE, _STAGES = 64, 64, 64, 4
+_WIDE = (128, 128, 32, 4)
+_WARPS = 4
 
 
 @triton.jit
@@ -37,10 +40,10 @@ def _rows_by_group_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """``out[rows of g] = a[rows of g] @ b[g]``. Program ``(m, n)`` takes row tile ``m`` of the flattened per-group
-    tile list (``tile_end`` its inclusive scan) and column tile ``n``; programs past the last tile exit."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    """``out[rows of g] = a[rows of g] @ b[g]``. Program ``(n, m)`` takes column tile ``n`` and row tile ``m`` of the
+    flattened per-group tile list (``tile_end`` its inclusive scan); programs past the last tile exit."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
     if pid_m >= tl.load(tile_end_ptr + N_GROUPS - 1):
         return
     lo = 0
@@ -129,17 +132,17 @@ def _weight_grad_kernel(
 
 def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor, *, wide: bool) -> torch.Tensor:
     """``F.grouped_mm(mat_a [M, K], mat_b [G, K, N], offs=offs)``: ``offs`` the int32 group ends; rows past the last
-    end are left unwritten, as torch leaves them. ``wide`` takes the 256-column tile, for many rows per group."""
+    end are left unwritten, as torch leaves them. ``wide`` takes the 128x128 tile, for many rows per group."""
     n_rows, depth = mat_a.shape
     n_groups, _, n_cols = mat_b.shape
     out = torch.empty((n_rows, n_cols), device=mat_a.device, dtype=mat_a.dtype)
     if n_rows == 0 or n_cols == 0:
         return out
+    row_tile, col_tile, k_tile, stages = _WIDE if wide else (_ROW_TILE, _COL_TILE, _K_TILE, _STAGES)
     starts = torch.cat([offs.new_zeros(1), offs[:-1]])
-    tile_end = torch.cumsum((offs - starts + _ROW_TILE - 1) // _ROW_TILE, 0, dtype=torch.int32)
+    tile_end = torch.cumsum((offs - starts + row_tile - 1) // row_tile, 0, dtype=torch.int32)
     # At most one partial tile per group beyond the full ones.
-    col_tile, stages = (_WIDE_COL_TILE, _WIDE_STAGES) if wide else (_COL_TILE, _STAGES)
-    grid = (triton.cdiv(n_rows, _ROW_TILE) + n_groups, triton.cdiv(n_cols, col_tile))
+    grid = (triton.cdiv(n_cols, col_tile), triton.cdiv(n_rows, row_tile) + n_groups)
     _rows_by_group_kernel[grid](
         mat_a,
         mat_b,
@@ -153,9 +156,9 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
         DEPTH=depth,
         N_GROUPS=n_groups,
         SEARCH_STEPS=max(1, (n_groups - 1).bit_length()),
-        BLOCK_M=_ROW_TILE,
+        BLOCK_M=row_tile,
         BLOCK_N=col_tile,
-        BLOCK_K=_K_TILE,
+        BLOCK_K=k_tile,
         num_warps=_WARPS,
         num_stages=stages,
     )
