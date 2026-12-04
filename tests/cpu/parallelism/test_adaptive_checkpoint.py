@@ -62,6 +62,6 @@ def test_threshold_reads_the_env(monkeypatch):
     monkeypatch.setenv("HALO_CKPT_SKIP_FREE_GIB", "24")
     assert _adaptive_skip_free_bytes() == 24 * GiB
     monkeypatch.setenv("HALO_CKPT_SKIP_FREE_GIB", "junk")
-    assert _adaptive_skip_free_bytes() == 12 * GiB
+    assert _adaptive_skip_free_bytes() == 20 * GiB
     monkeypatch.delenv("HALO_CKPT_SKIP_FREE_GIB")
-    assert _adaptive_skip_free_bytes() == 12 * GiB
+    assert _adaptive_skip_free_bytes() == 20 * GiB

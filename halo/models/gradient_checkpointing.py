@@ -127,9 +127,9 @@ def _adaptive_skip_free_bytes() -> int:
     """Free VRAM under which a checkpointed layer keeps its checkpoint. Above the line the call runs uncheckpointed —
     its activations stay allocated through backward — so the held set grows only while the device can afford it."""
     try:
-        return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "12")) * (1 << 30))
+        return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "20")) * (1 << 30))
     except ValueError:
-        return 12 << 30
+        return 20 << 30
 
 
 def _adaptive_checkpoint(inner: Callable, min_free_bytes: int) -> Callable:
