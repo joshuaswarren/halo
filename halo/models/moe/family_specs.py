@@ -152,6 +152,9 @@ class MoEFamilySpec:
     supports_fp32_non_ep_params: bool = True
     supports_routing_replay: bool = True
     supports_gradient_checkpointing: bool = True
+    # gradient_checkpointing_plan: family resolves to auto: a run the plan accepts checkpoints only what its
+    # memory budget needs.
+    plans_checkpointing: bool = False
     # Why expert TP computes another function for the family: it sums the partial outputs of an expert's
     # intermediate-axis shards after the combine, which holds only while the expert is linear past its activation.
     expert_tp_refusal: str | None = None
@@ -321,6 +324,8 @@ INKLING2_LOOP = replace(
     hub_conversion_keys=("inkling2_loop",),
     adapter_sync_backends=(),
     supports_routing_replay=False,
+    # Its loops replay every looped layer once per pass, so full checkpointing costs it most.
+    plans_checkpointing=True,
 )
 # Inkling 2's attention linears, each inside a projection module of its own (transformers 5.24), so LoRA targets the
 # ``linear`` under it: a recipe's attention targets and what vLLM serves.

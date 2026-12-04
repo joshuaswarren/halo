@@ -26,14 +26,16 @@ PLAN_OFF_REMEDY = (
 @dataclass(frozen=True)
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
-    optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    optimizer step; ``layer_recompute_bytes`` is the most one recompute call leaves allocated (its uncheckpointed saved
+    set), ``layer_held_bytes`` what each plan layer holds through the step once unchecked, by index: its recomputes'
+    saved sets net of the inputs its checkpoints keep, summed over every call it makes in a micro-step (a looped layer's
+    passes), and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
     peak: int
     head_phase_peak: int
     backward_peak: int
     layer_recompute_bytes: int
-    layer_input_bytes: int
+    layer_held_bytes: tuple[int, ...]
     reserved_peak: int
     non_torch_bytes: int
 
@@ -53,7 +55,6 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
-    looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -100,11 +101,6 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
-        reasons.append(
-            "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
-            "per pass, where the plan prices one per layer"
-        )
     return reasons
 
 
@@ -125,11 +121,17 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
+    """A layer that stops being checkpointed holds its ``layer_held_bytes`` more through the forward and the backward,
+    and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the activations are
+    freed, is the same under every policy."""
+    if len(step.layer_held_bytes) != num_layers:
+        raise ValueError(f"The step reading prices {len(step.layer_held_bytes)} layers, the plan {num_layers}.")
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+    extra = sum(
+        held
+        for index, held in enumerate(step.layer_held_bytes)
+        if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers != 0
+    )
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
