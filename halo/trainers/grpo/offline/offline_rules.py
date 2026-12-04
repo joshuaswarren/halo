@@ -11,6 +11,7 @@ from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.reference import ReferenceMode
+from halo.trainers.grpo.rounds.packed_rules import reject_unpackable_model
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
 
@@ -74,6 +75,26 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
             f"pipeline_parallel_size to take the per-row scorer."
         )
     return False
+
+
+def packs_training_rows(rows: int, parallelism_config, model, attn_impl: str | None) -> bool:
+    """Whether the loss forward can take the batch's ``rows`` as one flattened varlen backbone call, each row's
+    positions restarting at 0 so it scores as it does alone: a padded batch otherwise runs every layer over its widest
+    row's width, and at a few hundred tokens a row that is most of the work. Off for a single row, which has no padding
+    to drop, under CP and PP, which shard or stage the padded batch, under EP, whose dispatch the packed arena would
+    need sizing for, and for any model or backend
+    :func:`~halo.trainers.grpo.rounds.packed_rules.reject_unpackable_model` refuses."""
+    if rows < 2:
+        return False
+    if parallelism_config is not None and (
+        parallelism_config.is_cp_mode or parallelism_config.is_pp_mode or parallelism_config.ep_size > 1
+    ):
+        return False
+    try:
+        reject_unpackable_model(model, attn_impl)
+    except ValueError:
+        return False
+    return True
 
 
 def resolve_pp_max_length(args, parallelism_config) -> int | None:
