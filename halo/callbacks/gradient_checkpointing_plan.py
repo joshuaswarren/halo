@@ -32,10 +32,12 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
 )
-from halo.models.introspection.loops import is_looped
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -85,7 +87,8 @@ CUDA_MEMORY = MemoryReader(
 class StepMemoryProbe:
     """One step's :class:`~halo.models.gradient_checkpointing_plan.StepMemory`, from a wrapper on every plan layer's
     checkpoint function, inside the recompute scope it installs: the peak at each micro-step's first backward
-    recompute, each recompute's allocation delta, a checkpoint's input size and the peak before the optimizer step.
+    recompute, each recompute's allocation delta net of its checkpoint's input, summed per layer over the micro-step
+    (a looped layer recomputes once per pass), and the peak before the optimizer step.
     transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
     in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end."""
 
@@ -94,11 +97,12 @@ class StepMemoryProbe:
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
         self._recompute: list[int] = []
-        self._layer_input = 0
+        # One row per micro-step's backward, each plan layer's held bytes by index.
+        self._held: list[list[int]] = []
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
+            layer._gradient_checkpointing_func = self._measuring(checkpoint, index)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
@@ -121,53 +125,56 @@ class StepMemoryProbe:
             head_phase_peak=self._head_phase_peak,
             backward_peak=peak if self._backward_peak is None else self._backward_peak,
             layer_recompute_bytes=max(self._recompute),
-            layer_input_bytes=self._layer_input,
+            layer_held_bytes=tuple(map(max, zip(*self._held, strict=True))),
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def _measuring(self, checkpoint: Callable, index: int) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
+            return checkpoint(functools.partial(self._measure, index, function), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
+    def _measure(self, index: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
             self._in_backward_recompute = False
-            if args and isinstance(args[0], torch.Tensor):
-                self._layer_input = args[0].untyped_storage().nbytes()
             return function(*args, **kwargs)
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
             self._in_backward_recompute = True
+            self._held.append([0] * len(self._checkpoint_funcs))
         start = self._reader.allocated()
         output = function(*args, **kwargs)
-        self._recompute.append(self._reader.allocated() - start)
+        recompute = self._reader.allocated() - start
+        self._recompute.append(recompute)
+        # The recompute's input is the tensor the checkpoint kept, which the layer holds under every policy.
+        kept = args[0].untyped_storage().nbytes() if args and isinstance(args[0], torch.Tensor) else 0
+        self._held[-1][index] += recompute - kept
         return output
 
 
 def step_memory_across_ranks(local: StepMemory) -> StepMemory:
-    """COLLECTIVE, one all-reduce: the input takes the world MIN and the rest the MAX, since the prediction shrinks
-    with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
-    reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
+    """COLLECTIVE, one all-reduce, every field at the world MAX: the prediction grows with the peaks and each layer's
+    held bytes, and the budget shrinks with non-torch bytes and the reserved ratio. The ratio is each rank's own; the
+    world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    peak, head, backward, recompute, world_ratio, non_torch, *held = rank_max(
         [
             local.peak,
             local.head_phase_peak,
             local.backward_peak,
             local.layer_recompute_bytes,
-            -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            *local.layer_held_bytes,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(peak, head, backward, recompute, tuple(held), reserved, non_torch)
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -249,7 +256,6 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        looped_layers=is_looped(model.config),
     )
 
 
@@ -346,6 +352,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
 
 
+def family_plans_checkpointing(model) -> bool:
+    """Whether ``gradient_checkpointing_plan: family`` resolves to auto for this model."""
+    spec = find_moe_family_spec_for_config(base_transformers_model(model).config)
+    return spec is not None and spec.plans_checkpointing
+
+
 def build_gradient_checkpointing_plan_callback(
     training_config,
     model,
@@ -354,10 +366,15 @@ def build_gradient_checkpointing_plan_callback(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
-) -> GradientCheckpointingPlanCallback:
+    required: bool = True,
+) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
-    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ."""
+    Raises ``ValueError`` with every reason the run cannot take a plan, and on every rank when fingerprints differ.
+    Not ``required`` (a family's default), a run the plan refuses keeps full checkpointing and returns ``None``; the
+    reasons are rank-uniform, so every rank returns together."""
     if not torch.cuda.is_available():
+        if not required:
+            return None
         raise ValueError("gradient_checkpointing_plan: auto measures CUDA allocator readings and needs a GPU.")
     context = build_plan_context(
         training_config,
@@ -367,6 +384,11 @@ def build_gradient_checkpointing_plan_callback(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
     )
+    reasons = refusal_reasons(context)
+    if reasons and not required:
+        if is_global_main_process():
+            logger.info(f"The family's checkpointing plan stays off for this run: {'; '.join(reasons)}.")
+        return None
     reject_unplannable_run(context)
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]

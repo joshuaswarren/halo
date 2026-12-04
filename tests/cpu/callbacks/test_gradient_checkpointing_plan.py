@@ -29,6 +29,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_gradient_checkpointing_plan_callback,
     build_plan_context,
     build_plan_fingerprint,
+    family_plans_checkpointing,
     restore_recompute_floor,
     save_gradient_checkpointing_plan,
     step_memory_across_ranks,
@@ -57,6 +58,7 @@ from halo.models.gradient_checkpointing_plan import (
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
+from tests.common.inkling2 import excite_messages
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
     TINY_BAILING_LING3_MLA_FAMILY,
@@ -143,6 +145,12 @@ def _tiny(kind: str, layers: int = LAYERS):
     }
     if kind == "dense":
         return Qwen3ForCausalLM(Qwen3Config(**common)).train()
+    if kind == "looped":
+        model = tiny_family_model(
+            TINY_MOE_FAMILIES["inkling2_loop_text"], overrides={"vocab_size": VOCAB, "num_hidden_layers": layers}
+        )
+        excite_messages(model)
+        return model.train()
     aux = {"router_aux_loss_coef": 0.01, "output_router_logits": True} if kind == "moe_aux" else {}
     return Qwen3MoeForCausalLM(
         Qwen3MoeConfig(**common, moe_intermediate_size=64, num_experts=8, num_experts_per_tok=2, **aux)
@@ -201,6 +209,11 @@ def _train_step(
     return tracker.peak
 
 
+# Each Inkling-2-Mini layer unchecked alone prices within 0.2%; unchecked together its layers over-read by up to 2%,
+# on the safe side.
+SLACK = {"looped": 1.03}
+
+
 def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, accumulation: int = 1):
     """Reads the second step, since the first allocates the optimizer's moments. A transient allocation before the
     probe sets the ledger's peak above the step's, and the measured step leaves it to the probe, as production does."""
@@ -225,7 +238,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
     return model, optimizer, reading
 
 
-@pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux"])
+@pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux", "looped"])
 def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move(kind):
     tracker = _LiveBytes()
     model, optimizer, reading = _measured(kind, tracker)
@@ -235,7 +248,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_peak(reading, LAYERS, k)
-        assert measured <= predicted <= 1.005 * measured, (k, predicted, measured)
+        assert measured <= predicted <= SLACK.get(kind, 1.005) * measured, (k, predicted, measured)
     # A switch that never reached the layers would read as full checkpointing.
     apply_checkpointing_policy(model, 1)
     assert _train_step(model, optimizer, tracker) < 0.8 * predict_peak(reading, LAYERS, CHECKPOINTING_OFF)
@@ -246,10 +259,18 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     for k in (CHECKPOINTING_OFF, 4, 2):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model)
-        assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
+        assert loss == loss_full, k
+        if kind == "looped":
+            # A tensor upstream of the loop takes a gradient from every pass, summed in the order its checkpoints
+            # run their backwards: fp32 rounding apart. The layers after the loop take one path, so stay bitwise.
+            torch.testing.assert_close(grads, grads_full, rtol=1e-5, atol=1e-8, msg=str(k))
+            after_loop = [n for n in grads_full if any(f".layers.{i}." in n for i in (LAYERS - 2, LAYERS - 1))]
+            assert after_loop and all(torch.equal(grads[n], grads_full[n]) for n in after_loop), k
+        else:
+            assert all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
 
 
-@pytest.mark.parametrize("kind", ["dense", "moe"])
+@pytest.mark.parametrize("kind", ["dense", "moe", "looped"])
 def test_the_prediction_holds_under_gradient_accumulation(kind):
     """Each micro-step's backward starts on the gradients it accumulated, so the head phase is read at every
     micro-step's first recompute."""
@@ -259,7 +280,7 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, accumulation=2)
         predicted = predict_peak(reading, LAYERS, k)
-        assert measured <= predicted <= 1.005 * measured, (k, predicted, measured)
+        assert measured <= predicted <= SLACK.get(kind, 1.005) * measured, (k, predicted, measured)
 
 
 def test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_prediction():
@@ -334,7 +355,7 @@ def _memory(**fields) -> StepMemory:
         "head_phase_peak": 90,
         "backward_peak": 100,
         "layer_recompute_bytes": 11,
-        "layer_input_bytes": 1,
+        "layer_held_bytes": (10,) * LAYERS,
         "reserved_peak": 100,
         "non_torch_bytes": 0,
     }
@@ -383,7 +404,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +421,6 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -422,7 +441,8 @@ def _consensus_worker(rank: int, out_dir: str):
         head_phase_peak=2500 + 150 * rank,
         backward_peak=2600 + 150 * rank,
         layer_recompute_bytes=60 + 10 * rank,
-        layer_input_bytes=8 - rank % 2,
+        # Each layer's recompute net of its checkpoint's input, 60 + 10r against 8 - r % 2.
+        layer_held_bytes=(52 + 10 * rank + rank % 2,) * LAYERS,
         reserved_peak=2600 + 150 * rank,
         non_torch_bytes=30 * rank,
     )
@@ -446,7 +466,7 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
     assert len({r["plan"] for r in results}) == 1
     assert len({r["naive"] for r in results}) > 1  # without the reduction the ranks would disagree
     assert results[0]["world"]["peak"] == 2600 + 150 * (WORLD - 1)  # the hottest rank governs
-    assert results[0]["world"]["layer_input_bytes"] == 7  # and the smallest checkpoint input
+    assert results[0]["world"]["layer_held_bytes"] == [83] * LAYERS  # and the most any rank's layer holds
     assert results[0]["world"]["reserved_peak"] == 2600 + 150 * (WORLD - 1)
     # The most memory outside any rank's allocator: every 4 fits the min-reduced budget, not this one.
     assert results[0]["world"]["non_torch_bytes"] == 30 * (WORLD - 1)
@@ -678,11 +698,12 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    # A looped model plans: its reading prices each layer over every pass it makes.
+    assert refusal_reasons(build(sft(packing=True), model=_tiny("looped"))) == []
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -850,6 +871,35 @@ def test_the_builder_needs_a_gpu(tmp_path):
         )
 
 
+def test_a_family_default_the_plan_refuses_keeps_full_checkpointing(tmp_path):
+    """An explicit auto raises on a run it cannot plan; the family's default leaves that run fully checkpointed."""
+    config = SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True)
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback,
+        config,
+        _enabled("dense"),
+        ParallelismConfig(),
+        _PlainTrainer,
+        packed_rows=False,
+        multimodal_rows=False,
+    )
+    with mock.patch.object(torch.cuda, "is_available", return_value=True):
+        assert build(required=False) is None
+        with pytest.raises(ValueError, match="does not pack"):
+            build()
+    with mock.patch.object(torch.cuda, "is_available", return_value=False):
+        assert build(required=False) is None
+
+
+def test_only_inkling_2_mini_takes_the_plan_by_default():
+    torch.manual_seed(0)
+    assert family_plans_checkpointing(_tiny("looped"))
+    assert family_plans_checkpointing(tiny_family_model(TINY_MOE_VLM_FAMILIES["inkling2_loop"]))
+    assert not family_plans_checkpointing(tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]))
+    assert not family_plans_checkpointing(_tiny("moe"))
+    assert not family_plans_checkpointing(_tiny("dense"))
+
+
 def test_the_script_hands_the_plan_the_rows_its_caller_names():
     context = ScriptContext(
         parallelism_config=ParallelismConfig(),
@@ -867,13 +917,23 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "required": True}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "required": True}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
+        args.gradient_checkpointing_plan = "family"
+        with mock.patch.object(script_entry, "family_plans_checkpointing", return_value=False):
+            assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        assert build.call_count == 2
+        with mock.patch.object(script_entry, "family_plans_checkpointing", return_value=True):
+            assert configure_balancing_and_build_callbacks(args, "config", "model", context) == ["plan"]
+            assert build.call_args.kwargs["required"] is False
+            # A family default the run refuses adds no callback.
+            build.return_value = None
+            assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
 
 
 class _Stop(Exception):
