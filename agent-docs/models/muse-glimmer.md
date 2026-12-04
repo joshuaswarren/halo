@@ -22,6 +22,13 @@ warm-up, so no kernel compiles mid-run. CPU states keep the upstream forwards.
   (`halo/kernels/fused_glu.py`), one pass each way where the eager SiLU, product and backward take five. At the
   release's widths and 8,192 tokens one MLP's forward and backward takes 35.6 ms against 36.2 on one RTX PRO 6000
   (HF job `6b1259d2eac0109646ad6475`).
+- **Norms.** Every Muse Glimmer RMS norm runs on one Triton kernel pair (`halo/kernels/offset_rms_norm.py`):
+  `x * rsqrt(mean(x²) + eps) * (offset + w)` in fp32, rounded once to the states' dtype. That covers the four `1 + w`
+  sandwich norms of each layer (`offset` 1) and the weightless query, key and embedding norms. A query or key in the
+  attention's transposed layout runs in its contiguous layout and comes back as the same view. The eager form casts,
+  squares, averages, scales, multiplies and casts back, with as many passes in backward. At 8,192 tokens a sandwich
+  norm's forward and backward takes 0.64 ms against 4.98, the query norm's 0.44 against 2.61 (HF job
+  `6b125aeceac0109646ad66bc`). A trainable norm weight takes an eager reduction for its gradient; LoRA runs freeze it.
 
 ## Loading
 
