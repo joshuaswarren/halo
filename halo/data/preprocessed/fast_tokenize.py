@@ -39,12 +39,12 @@ def _balanced_bounds(dataset: Dataset, text_field: str, workers: int, n: int) ->
     """Contiguous row bounds where each shard holds about the same byte volume of text.
 
     Encode cost tracks document length, not row index, so equal-row shards leave a straggler
-    on the shard that drew the long documents. Three byte-balanced shards per worker instead:
+    on the shard that drew the long documents. Five byte-balanced shards per worker instead:
     the pool dispatches them dynamically, so the tail is bounded by one small shard.
     """
     lengths = pc.utf8_length(dataset.data.column(text_field)).to_numpy()
     cum = np.concatenate(([0], np.cumsum(lengths.astype(np.int64))))
-    tasks = min(workers * 3, n)
+    tasks = min(workers * 5, n)
     interior = np.searchsorted(cum, np.linspace(0, cum[-1], tasks + 1)[1:-1], side="left")
     cuts = np.unique(np.concatenate(([0], interior, [n])))
     return [(int(cuts[i]), int(cuts[i + 1])) for i in range(len(cuts) - 1)]
