@@ -19,21 +19,25 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 
 def uses_triton_grouped_mm(rows: torch.Tensor, offs: torch.Tensor | None) -> bool:
     """Whether a grouped GEMM over ``rows`` split at ``offs`` runs the Triton kernels: half precision on compute
-    capability 12.x, which torch's fused kernels do not target, with at most ``GROUPED_MM_SMALL_TILE_DIM`` rows per
-    group on average. Past that torch's per-group GEMMs are big enough to match the kernels."""
+    capability 12.x, where torch has no fused grouped GEMM and loops over the groups after reading ``offs`` back to the
+    host."""
     return (
         offs is not None
         and rows.is_cuda
         and rows.dtype in (torch.bfloat16, torch.float16)
-        and rows.shape[0] <= GROUPED_MM_SMALL_TILE_DIM * offs.shape[0]
         and torch.cuda.get_device_capability(rows.device)[0] == 12
     )
+
+
+def _past_small_tile(rows: torch.Tensor, offs: torch.Tensor) -> bool:
+    """More than ``GROUPED_MM_SMALL_TILE_DIM`` rows per group on average; the EP warm-up runs both sides."""
+    return rows.shape[0] > GROUPED_MM_SMALL_TILE_DIM * offs.shape[0]
 
 
 def _rows_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor:
     """``mat_a [M, K]`` by the group's ``mat_b [G, K, N]``."""
     if uses_triton_grouped_mm(mat_a, offs):
-        return grouped_mm_rows(mat_a, mat_b, offs)
+        return grouped_mm_rows(mat_a, mat_b, offs, wide=_past_small_tile(mat_a, offs))
     return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
@@ -53,7 +57,9 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
     if needs_b:
         grad_b = (
             grouped_mm_weight_grad(mat_a, grad_output, offs)
-            if uses_triton_grouped_mm(grad_output, offs)
+            # Past the small tile the weight-grad kernel trails torch's loop: 8.0 against 5.1 ms for both projections
+            # at 512 rows per group (HF job 6b11e6169a452457e18639b4).
+            if uses_triton_grouped_mm(grad_output, offs) and not _past_small_tile(grad_output, offs)
             else F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
         )
     return grad_a, grad_b

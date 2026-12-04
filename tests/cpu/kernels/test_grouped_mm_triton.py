@@ -21,11 +21,11 @@ from halo.kernels.grouped_mm_triton import grouped_mm_rows, grouped_mm_weight_gr
 findings = []
 generator = torch.Generator().manual_seed(0)
 # (counts per group, K, N): empty groups first, middle and last; groups spanning several row tiles; widths off the
-# 64-wide tiles.
+# 64- and 256-wide column tiles.
 cases = [
     ((0, 5, 70, 0, 1, 33, 0), 72, 136),
     ((3, 1, 2), 8, 16),
-    ((140, 0, 300), 40, 24),
+    ((140, 0, 300), 40, 280),
 ]
 for counts, depth, width in cases:
     offs = torch.tensor(counts).cumsum(0).to(torch.int32)
@@ -36,14 +36,15 @@ for counts, depth, width in cases:
     starts = [0, *offs[:-1].tolist()]
     groups = list(zip(starts, offs.tolist()))
     expected = torch.cat([a[s:e] @ b[g] for g, (s, e) in enumerate(groups)])
-    got = grouped_mm_rows(a, b, offs)
-    if not torch.allclose(got, expected, rtol=1e-5, atol=1e-4):
-        findings.append(f"{{counts}}: forward differs by {{(got - expected).abs().max():.2e}}")
     # The input gradient reads the weight transposed in place, as grouped_mm_grads hands it.
-    expected = torch.cat([grad[s:e] @ b[g].t() for g, (s, e) in enumerate(groups)])
-    got = grouped_mm_rows(grad, b.transpose(-2, -1), offs)
-    if not torch.allclose(got, expected, rtol=1e-5, atol=1e-4):
-        findings.append(f"{{counts}}: input grad differs by {{(got - expected).abs().max():.2e}}")
+    expected_grad = torch.cat([grad[s:e] @ b[g].t() for g, (s, e) in enumerate(groups)])
+    for wide in (False, True):
+        got = grouped_mm_rows(a, b, offs, wide=wide)
+        if not torch.allclose(got, expected, rtol=1e-5, atol=1e-4):
+            findings.append(f"{{counts}} wide={{wide}}: forward differs by {{(got - expected).abs().max():.2e}}")
+        got = grouped_mm_rows(grad, b.transpose(-2, -1), offs, wide=wide)
+        if not torch.allclose(got, expected_grad, rtol=1e-5, atol=1e-4):
+            findings.append(f"{{counts}} wide={{wide}}: input grad differs by {{(got - expected_grad).abs().max():.2e}}")
     expected = torch.stack([a[s:e].t() @ grad[s:e] for s, e in groups])
     got = grouped_mm_weight_grad(a, grad, offs)
     if not torch.allclose(got, expected, rtol=1e-5, atol=1e-4):
@@ -55,8 +56,8 @@ print("{_INTERPRETED_MARKER}" + "|".join(findings))
 
 
 def test_kernels_match_one_matmul_per_group():
-    """Forward, the input gradient through a transposed weight view and the weight gradient, with empty groups, groups
-    spanning several row tiles, and widths off every tile edge."""
+    """Forward and the input gradient through a transposed weight view on both column tiles, and the weight gradient,
+    with empty groups, groups spanning several row tiles, and widths off every tile edge."""
     assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 
 
@@ -66,7 +67,7 @@ class _Recorder:
 
     def __call__(self, name):
         def record(*args, **kwargs):
-            self.calls.append(name)
+            self.calls.append(f"{name}:{'wide' if kwargs['wide'] else 'narrow'}" if "wide" in kwargs else name)
             first = args[0].as_subclass(torch.Tensor)
             return torch.zeros(1).as_subclass(CudaLike) if first.numel() else first
 
@@ -95,7 +96,7 @@ def test_only_half_precision_on_compute_capability_12_takes_the_triton_kernels(m
     with torch.no_grad():
         grouped_mm_module.grouped_mm(a, b, offs=offs)
     grouped_mm_module.grouped_mm_grads(a, b, grad, offs, needs_a=True, needs_b=True)
-    expected = ["triton_rows", "triton_rows", "triton_weight_grad"] if triton else ["torch"] * 3
+    expected = ["triton_rows:narrow", "triton_rows:narrow", "triton_weight_grad"] if triton else ["torch"] * 3
     assert recorder.calls == expected
 
 
@@ -112,9 +113,16 @@ def test_no_offsets_keeps_torch(monkeypatch):
     assert recorder.calls == ["torch"]
 
 
-@pytest.mark.parametrize(("rows", "triton"), [(2 * grouped_mm_module.GROUPED_MM_SMALL_TILE_DIM, True), (257, False)])
-def test_groups_past_the_small_tile_keep_torch(monkeypatch, rows, triton):
-    """Past ``GROUPED_MM_SMALL_TILE_DIM`` rows per group on average torch's per-group GEMMs match the kernels."""
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (2 * grouped_mm_module.GROUPED_MM_SMALL_TILE_DIM, ["triton_rows:narrow", "triton_weight_grad"]),
+        (2 * grouped_mm_module.GROUPED_MM_SMALL_TILE_DIM + 1, ["triton_rows:wide", "torch"]),
+    ],
+)
+def test_groups_past_the_small_tile_take_the_wide_tile_and_torchs_weight_grad(monkeypatch, rows, expected):
+    """Past ``GROUPED_MM_SMALL_TILE_DIM`` rows per group on average the rows kernel takes its wide tile, and the
+    weight gradient, which trails torch's loop there, goes back to torch."""
     recorder = _Recorder()
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (12, 0))
     monkeypatch.setattr(grouped_mm_module, "grouped_mm_rows", recorder("triton_rows"))
@@ -124,7 +132,7 @@ def test_groups_past_the_small_tile_keep_torch(monkeypatch, rows, triton):
     b = torch.ones(2, 8, 8, dtype=torch.bfloat16).as_subclass(CudaLike)
     offs = torch.tensor([1, rows]).as_subclass(CudaLike)
     grouped_mm_module.grouped_mm_grads(a, b, grad, offs, needs_a=True, needs_b=True)
-    assert recorder.calls == (["triton_rows", "triton_weight_grad"] if triton else ["torch"] * 2)
+    assert recorder.calls == expected
 
 
 if __name__ == "__main__":

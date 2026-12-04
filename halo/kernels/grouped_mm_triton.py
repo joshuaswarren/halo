@@ -7,9 +7,12 @@ import torch
 import triton
 import triton.language as tl
 
-# Swept on an RTX PRO 6000 at Inkling-2-Mini's expert shapes (64 rows per expert on average): 1.8x to 3.1x torch's
-# per-group loop per projection. Past ``GROUPED_MM_SMALL_TILE_DIM`` mean rows the loop's GEMMs are big enough to match.
-_ROW_TILE, _COL_TILE, _K_TILE, _WARPS, _STAGES = 64, 64, 64, 4, 4
+# Swept on an RTX PRO 6000 at Inkling-2-Mini's expert shapes (HF job 6b11e6639a452457e18639ef). At 64 rows per expert
+# on average the narrow tile runs 1.8x to 3.1x torch's per-group loop per projection; at 512 the wide one matches the
+# loop's GPU time without its launches and host syncs. Both share the row tile, so they share the tile map.
+_ROW_TILE, _K_TILE, _WARPS = 64, 64, 4
+_COL_TILE, _STAGES = 64, 4
+_WIDE_COL_TILE, _WIDE_STAGES = 256, 2
 
 
 @triton.jit
@@ -124,9 +127,9 @@ def _weight_grad_kernel(
     tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=k_ok[:, None] & col_ok[None, :])
 
 
-def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor, *, wide: bool) -> torch.Tensor:
     """``F.grouped_mm(mat_a [M, K], mat_b [G, K, N], offs=offs)``: ``offs`` the int32 group ends; rows past the last
-    end are left unwritten, as torch leaves them."""
+    end are left unwritten, as torch leaves them. ``wide`` takes the 256-column tile, for many rows per group."""
     n_rows, depth = mat_a.shape
     n_groups, _, n_cols = mat_b.shape
     out = torch.empty((n_rows, n_cols), device=mat_a.device, dtype=mat_a.dtype)
@@ -135,7 +138,8 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
     starts = torch.cat([offs.new_zeros(1), offs[:-1]])
     tile_end = torch.cumsum((offs - starts + _ROW_TILE - 1) // _ROW_TILE, 0, dtype=torch.int32)
     # At most one partial tile per group beyond the full ones.
-    grid = (triton.cdiv(n_rows, _ROW_TILE) + n_groups, triton.cdiv(n_cols, _COL_TILE))
+    col_tile, stages = (_WIDE_COL_TILE, _WIDE_STAGES) if wide else (_COL_TILE, _STAGES)
+    grid = (triton.cdiv(n_rows, _ROW_TILE) + n_groups, triton.cdiv(n_cols, col_tile))
     _rows_by_group_kernel[grid](
         mat_a,
         mat_b,
@@ -150,10 +154,10 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
         N_GROUPS=n_groups,
         SEARCH_STEPS=max(1, (n_groups - 1).bit_length()),
         BLOCK_M=_ROW_TILE,
-        BLOCK_N=_COL_TILE,
+        BLOCK_N=col_tile,
         BLOCK_K=_K_TILE,
         num_warps=_WARPS,
-        num_stages=_STAGES,
+        num_stages=stages,
     )
     return out
 
