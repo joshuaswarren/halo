@@ -112,6 +112,7 @@ def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
     patch_ce_stats_readback()
+    patch_flce_backward_sync()
 
 
 def _ce_forward_one_readback(
@@ -267,6 +268,72 @@ def patch_ce_stats_readback() -> None:
         return
     _ce_forward_one_readback._halo_one_readback = True
     ops.cross_entropy_forward = _ce_forward_one_readback
+
+
+def _liger_ops_flce():
+    from liger_kernel.ops import fused_linear_cross_entropy
+
+    return fused_linear_cross_entropy
+
+
+def _flce_backward_no_sync(grad_output, grad_input, grad_weight, grad_bias):
+    """``liger_kernel.ops.fused_linear_cross_entropy.fused_linear_cross_entropy_backward`` without its
+    ``torch.equal(grad_output, 1.0)`` guard: that check is a host sync per backward call (inkling2-mini profile:
+    ~57 ms/step), and skipping the scale buys one triton launch. Multiplying by exactly 1.0 is IEEE-exact, so
+    always running the mul kernels keeps identical numerics."""
+    ops = _liger_ops_flce()
+    num_warps = 32 if not ops.is_hip() else 16
+
+    BT, H = grad_input.shape
+    ops.element_mul_kernel[(BT,)](
+        grad_input,
+        grad_input.stride(-2),
+        grad_output,
+        H,
+        BLOCK_SIZE=min(ops.MAX_FUSED_SIZE, ops.triton.next_power_of_2(H)),
+        num_warps=num_warps,
+    )
+
+    if grad_weight is not None:
+        V, H = grad_weight.shape
+        ops.element_mul_kernel[(V,)](
+            grad_weight,
+            grad_weight.stride(-2),
+            grad_output,
+            H,
+            BLOCK_SIZE=min(ops.MAX_FUSED_SIZE, ops.triton.next_power_of_2(H)),
+            num_warps=num_warps,
+        )
+
+    if grad_bias is not None:
+        ops.element_mul_kernel[(grad_bias.shape[0],)](
+            grad_bias,
+            grad_bias.stride(-1),
+            grad_output,
+            1,
+            BLOCK_SIZE=min(ops.MAX_FUSED_SIZE, ops.triton.next_power_of_2(H)),
+            num_warps=num_warps,
+        )
+    return grad_input, grad_weight, grad_bias
+
+
+def patch_flce_backward_sync() -> None:
+    """Swap Liger's ``fused_linear_cross_entropy_backward`` for the no-sync version; idempotent, and skipped when
+    upstream drifts off the signature this copy reproduces (0.8.x)."""
+    ops = _liger_ops_flce()
+    if getattr(ops.fused_linear_cross_entropy_backward, "_halo_no_sync", False):
+        return
+    params = list(inspect.signature(ops.fused_linear_cross_entropy_backward).parameters)
+    if params != ["grad_output", "grad_input", "grad_weight", "grad_bias"]:
+        warn_once(
+            logger,
+            _warned,
+            "liger_flce_backward",
+            "liger_kernel fused_linear_cross_entropy_backward signature changed; skipping halo's no-sync patch.",
+        )
+        return
+    _flce_backward_no_sync._halo_no_sync = True
+    ops.fused_linear_cross_entropy_backward = _flce_backward_no_sync
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
