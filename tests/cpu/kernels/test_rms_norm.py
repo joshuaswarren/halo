@@ -20,31 +20,31 @@ import torch.nn.functional as F
 from halo.kernels.rms_norm import fused_rms_norm
 
 findings = []
-for weight_dtype, tolerance in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
-    torch.manual_seed(0)
-    # A width off a power of two, so the row tile is masked.
-    eps = 1e-6
-    weight = torch.nn.Parameter((torch.randn(96) * 0.2 + 1.0).to(weight_dtype))
-    for rows, hidden in ((2, 96), (5, 96)):
-        x0 = (torch.randn(rows, hidden) * 3).to(torch.bfloat16)
-        results = []
-        for fused in (False, True):
-            weight.grad = None
-            x = x0.clone().requires_grad_(True)
-            if fused:
-                out = fused_rms_norm(x, weight, eps)
-            else:
-                out = F.rms_norm(x.float(), (hidden,), weight.float(), eps).type_as(x)
-            (out * out).sum().backward()
-            results.append((out.detach(), x.grad.clone(), weight.grad.clone()))
-        for name, want, got in zip(("out", "x grad", "weight grad"), *results):
-            if want.dtype != got.dtype:
-                findings.append(f"{{weight_dtype}} {{name}}: {{got.dtype}}, not {{want.dtype}}")
-            scale = max(want.float().abs().max().item(), 1.0)
-            if (got.float() - want.float()).abs().max().item() > tolerance * scale:
-                findings.append(
-                    f"{{weight_dtype}} {{name}} differs by {{(got.float() - want.float()).abs().max():.2e}} at scale {{scale:.2e}}"
-                )
+for x_dtype, tolerance in ((torch.float32, 1e-5), (torch.bfloat16, 5e-3)):
+    for weight_dtype in (torch.float32, torch.bfloat16):
+        torch.manual_seed(0)
+        eps = 1e-6
+        weight = torch.nn.Parameter((torch.randn(96) * 0.2 + 1.0).to(weight_dtype))
+        for rows, hidden in ((2, 96), (5, 96)):
+            x0 = (torch.randn(rows, hidden) * 3).to(x_dtype)
+            results = []
+            for fused in (False, True):
+                weight.grad = None
+                x = x0.clone().requires_grad_(True)
+                if fused:
+                    out = fused_rms_norm(x, weight, eps)
+                else:
+                    out = F.rms_norm(x.float(), (hidden,), weight.float(), eps).type_as(x)
+                (out * out).sum().backward()
+                results.append((out.detach(), x.grad.clone(), weight.grad.clone()))
+            for name, want, got in zip(("out", "x grad", "weight grad"), *results):
+                if want.dtype != got.dtype:
+                    findings.append(f"{{x_dtype}} {{weight_dtype}} {{name}}: {{got.dtype}}, not {{want.dtype}}")
+                scale = max(want.float().abs().max().item(), 1.0)
+                if (got.float() - want.float()).abs().max().item() > tolerance * scale:
+                    findings.append(
+                        f"{{x_dtype}} {{weight_dtype}} {{name}} differs by {{(got.float() - want.float()).abs().max():.2e}} at scale {{scale:.2e}}"
+                    )
 # The weightless call normalizes unscaled.
 x = (torch.randn(3, 96) * 2).to(torch.bfloat16).requires_grad_(True)
 out = fused_rms_norm(x, None, 1e-6)
