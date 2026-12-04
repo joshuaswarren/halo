@@ -49,6 +49,7 @@ from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
+from halo.models.moe.aux_loss_batching import patch_gpt_oss_aux_loss
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
@@ -201,6 +202,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each dense MLP runs its SiLU and the product eagerly, five passes over the intermediate halves.
     if model_type_matches(model_config, "muse_glimmer"):
         apply_muse_glimmer_patches()
+    # Else the aux loss iterates the router-logit tuple a layer at a time, a dozen launches a layer.
+    if model_type_matches(model_config, "gpt_oss"):
+        patch_gpt_oss_aux_loss()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
