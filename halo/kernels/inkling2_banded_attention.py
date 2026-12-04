@@ -1049,6 +1049,8 @@ def banded_attention_backward(
     batch, heads, length, head_dim = query.shape
     kv_heads = key.shape[1]
     dout = dout.contiguous()
+    # The kernels step one query at a time along the sinks; the attention layer hands them in transposed.
+    sinks = sinks.contiguous()
     delta = torch.empty(batch, heads, length, dtype=torch.float32, device=query.device)
     dsink = torch.empty_like(delta)
     _bwd_preprocess[(triton.cdiv(length, 64), batch * heads)](
