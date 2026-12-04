@@ -25,7 +25,7 @@ def _run(module, block_states, partial, weights, fused):
         out = block_attention_residual(b, p, module.query.view(weights.shape[-2], HIDDEN), module.norm.eps)
     else:
         # The CPU path of the patch: the same arithmetic as plain matmuls.
-        out = torch.stack(_block_attention_residual_forward(module, b.cpu(), p.cpu()), dim=-2).cuda()
+        out = torch.stack(_block_attention_residual_forward(module, b, p), dim=-2)
     (out * weights).sum().backward()
     return out.detach(), b.grad, p.grad, module.query.grad.clone()
 
