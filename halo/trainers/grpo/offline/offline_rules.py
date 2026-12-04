@@ -77,12 +77,15 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
     return False
 
 
-def packs_training_rows(parallelism_config, model, attn_impl: str | None) -> bool:
-    """Whether the loss forward can take the batch's rows as one flattened varlen backbone call, each row's positions
-    restarting at 0 so it scores as it does alone: a padded batch otherwise runs every layer over its widest row's
-    width, and at a few hundred tokens a row that is most of the work. Off under CP and PP, which shard or stage the
-    padded batch, under EP, whose dispatch the packed arena would need sizing for, and for any model or backend
+def packs_training_rows(rows: int, parallelism_config, model, attn_impl: str | None) -> bool:
+    """Whether the loss forward can take the batch's ``rows`` as one flattened varlen backbone call, each row's
+    positions restarting at 0 so it scores as it does alone: a padded batch otherwise runs every layer over its widest
+    row's width, and at a few hundred tokens a row that is most of the work. Off for a single row, which has no padding
+    to drop, under CP and PP, which shard or stage the padded batch, under EP, whose dispatch the packed arena would
+    need sizing for, and for any model or backend
     :func:`~halo.trainers.grpo.rounds.packed_rules.reject_unpackable_model` refuses."""
+    if rows < 2:
+        return False
     if parallelism_config is not None and (
         parallelism_config.is_cp_mode or parallelism_config.is_pp_mode or parallelism_config.ep_size > 1
     ):

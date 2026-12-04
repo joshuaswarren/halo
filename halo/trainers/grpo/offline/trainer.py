@@ -207,7 +207,7 @@ class OfflineGRPOTrainer(
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
         if self.ref_model is not None and args.disable_dropout:
             disable_dropout_in_model(self.ref_model)
-        self._configure_row_packing(model, self.ref_model, parallelism_config)
+        self._configure_row_packing(args.per_device_train_batch_size, model, self.ref_model, parallelism_config)
         callbacks = self._with_min_log_prob_scheduler(args, model, callbacks)
 
         super().__init__(
@@ -228,12 +228,12 @@ class OfflineGRPOTrainer(
         )
         self._finish_offline_init(train_dataset, eval_dataset)
 
-    def _configure_row_packing(self, model, ref_model, parallelism_config) -> None:
+    def _configure_row_packing(self, rows, model, ref_model, parallelism_config) -> None:
         """Score the loss forward's rows packed (:func:`packs_training_rows`) through the chunked head, which then
         scores every forward; a family whose head the chunked sweep cannot reproduce keeps the padded full-logits
         path. A live reference model packs alongside, inside the same training step, so it must pass too."""
         if not all(
-            packs_training_rows(parallelism_config, m, effective_attn_implementation(m.config))
+            packs_training_rows(rows, parallelism_config, m, effective_attn_implementation(m.config))
             for m in (model, ref_model)
             if m is not None
         ):

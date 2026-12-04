@@ -32,17 +32,22 @@ def _layout(cp: bool = False, pp: bool = False, ep: int = 1):
 
 @pytest.mark.parametrize("parallelism", [None, _layout()])
 def test_a_varlen_backend_packs_the_rows(parallelism):
-    assert packs_training_rows(parallelism, _tiny_model(), "flash_attention_2")
+    assert packs_training_rows(2, parallelism, _tiny_model(), "flash_attention_2")
+
+
+def test_a_single_row_batch_keeps_the_padded_path():
+    # One row carries no padding to drop, so packing would only add its bookkeeping and the fp32 head.
+    assert not packs_training_rows(1, None, _tiny_model(), "flash_attention_2")
 
 
 @pytest.mark.parametrize("attn_impl", ["sdpa", "eager", None])
 def test_a_dense_backend_keeps_the_padded_batch(attn_impl):
-    assert not packs_training_rows(None, _tiny_model(), attn_impl)
+    assert not packs_training_rows(2, None, _tiny_model(), attn_impl)
 
 
 @pytest.mark.parametrize("layout", [_layout(cp=True), _layout(pp=True), _layout(ep=2)])
 def test_a_sharded_or_staged_layout_keeps_the_padded_batch(layout):
-    assert not packs_training_rows(layout, _tiny_model(), "flash_attention_2")
+    assert not packs_training_rows(2, layout, _tiny_model(), "flash_attention_2")
 
 
 def _stub_trainer() -> OfflineGRPOTrainer:
@@ -58,26 +63,32 @@ def _stub_trainer() -> OfflineGRPOTrainer:
 
 def test_the_trainer_moves_a_packable_model_onto_the_packed_chunked_scorer():
     trainer = _stub_trainer()
-    trainer._configure_row_packing(_tiny_model("flash_attention_2"), None, None)
+    trainer._configure_row_packing(2, _tiny_model("flash_attention_2"), None, None)
     assert trainer._packs_microbatches and trainer._use_chunked_grpo_logprobs
 
 
 def test_the_trainer_leaves_an_sdpa_model_on_the_padded_path():
     trainer = _stub_trainer()
-    trainer._configure_row_packing(_tiny_model("sdpa"), None, None)
+    trainer._configure_row_packing(2, _tiny_model("sdpa"), None, None)
+    assert not trainer._packs_microbatches and not trainer._use_chunked_grpo_logprobs
+
+
+def test_the_trainer_leaves_single_row_micro_batches_on_the_padded_path():
+    trainer = _stub_trainer()
+    trainer._configure_row_packing(1, _tiny_model("flash_attention_2"), None, None)
     assert not trainer._packs_microbatches and not trainer._use_chunked_grpo_logprobs
 
 
 def test_a_live_reference_on_a_dense_backend_keeps_the_policy_padded():
     # The live reference scores inside the training step, so it would take the packed branch with the policy.
     trainer = _stub_trainer()
-    trainer._configure_row_packing(_tiny_model("flash_attention_2"), _tiny_model("sdpa"), None)
+    trainer._configure_row_packing(2, _tiny_model("flash_attention_2"), _tiny_model("sdpa"), None)
     assert not trainer._packs_microbatches and not trainer._use_chunked_grpo_logprobs
 
 
 def test_a_live_reference_on_a_varlen_backend_packs_with_the_policy():
     trainer = _stub_trainer()
-    trainer._configure_row_packing(_tiny_model("flash_attention_2"), _tiny_model("flash_attention_2"), None)
+    trainer._configure_row_packing(2, _tiny_model("flash_attention_2"), _tiny_model("flash_attention_2"), None)
     assert trainer._packs_microbatches
 
 
