@@ -1,6 +1,6 @@
 """PEFT's LoRA ``Linear`` over a frozen ``nn.Linear`` base as one autograd function whose GEMM epilogues do the glue:
-``addmm(base, h, B.T, alpha=scaling)`` adds the scaled adapter output to the base, and the backward's
-``addmm(lora_dx, grad, W)`` adds the base's input gradient to the adapter's. PEFT runs ``base + B(A(dropout(x))) *
+an in-place ``base.addmm_(h, B.T, alpha=scaling)`` adds the scaled adapter output to the base, and the backward's
+``lora_dx.addmm_(grad, W)`` adds the base's input gradient to the adapter's. PEFT runs ``base + B(A(dropout(x))) *
 scaling`` as separate passes: the scaling multiply and the add over every ``[tokens, out]`` output, both again in
 backward, and an add of the two input gradients. Dropout is the same ``native_dropout`` call PEFT's ``nn.Dropout``
 makes, and a checkpoint's recompute draws the same mask again. With adapters at ``x``'s dtype the masks are PEFT's.
@@ -29,7 +29,8 @@ class _LoraLinear(torch.autograd.Function):
         base = F.linear(rows, weight, bias)
         dropped, mask = _dropout(rows, p, True) if p > 0 else (rows, None)
         h = dropped @ lora_a.t()
-        out = torch.addmm(base, h, lora_b.t(), alpha=scaling)
+        # In place on the base output this function owns: out-of-place addmm first copies it whole into a new buffer.
+        out = base.addmm_(h, lora_b.t(), alpha=scaling)
         ctx.save_for_backward(
             dropped if ctx.needs_input_grad[3] else None,
             h if ctx.needs_input_grad[4] else None,
@@ -54,7 +55,7 @@ class _LoraLinear(torch.autograd.Function):
             lora_dx = dh @ lora_a
             if mask is not None:
                 lora_dx = torch.ops.aten.native_dropout_backward(lora_dx, mask, 1.0 / (1.0 - ctx.p))
-            dx = torch.addmm(lora_dx, g, weight).view(ctx.x_shape)
+            dx = lora_dx.addmm_(g, weight).view(ctx.x_shape)
         return dx, None, None, d_lora_a, d_lora_b, None, None
 
 
