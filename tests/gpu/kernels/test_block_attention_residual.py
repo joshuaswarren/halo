@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.kernels import block_attention_residual as fused
 from halo.kernels.block_attention_residual import block_attention_residual
-from halo.models.families.inkling2 import _block_attention_residual_forward
+from halo.models.families.inkling2 import _block_attention_residual_forward, warm_block_attention_residual
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -48,17 +49,62 @@ def test_matches_the_matmul_residual():
                 assert want is None or want.numel() == 0, name
                 continue
             want = want.to(got.device)
-            err = ((got.float() - want.float()).abs().max() / want.float().abs().max().clamp(min=1e-12)).item()
+            # Against the larger of the reference's magnitude and 1: a zero gradient (one state) carries rounding.
+            err = ((got.float() - want.float()).abs().max() / want.float().abs().max().clamp(min=1.0)).item()
             log(f"  {blocks} blocks, {queries} queries, {block_dtype}: {name} max error over max magnitude {err:.2e}")
             assert got.dtype == want.dtype, f"{name}: {got.dtype} against {want.dtype}"
             assert err < (1e-5 if block_dtype == torch.float32 else 1e-2), f"{name} differs: {err:.2e}"
     print("  fused block attention residual matches the matmul residual PASS")
 
 
+class _Model(torch.nn.Module):
+    """What the warm-up reads: the residual modules, their config and the input embedding's dtype."""
+
+    def __init__(self, config, queries_per_residual):
+        super().__init__()
+        self.residuals = torch.nn.ModuleList(
+            Inkling2BlockAttentionResidual(config, num_queries=n) for n in queries_per_residual
+        ).cuda()
+        self.embed = torch.nn.Embedding(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+    def get_input_embeddings(self):
+        return self.embed
+
+
+def _compiled_binaries(kernel) -> int:
+    return len(kernel.device_caches[torch.cuda.current_device()][0])
+
+
+def test_no_call_compiles_after_the_warm_up():
+    """Inkling-2-Mini's calls: zero to four bf16 blocks, a bf16 or fp32 partial state, one, three or four queries, any
+    position count. A count or dtype the warm-up missed would compile mid-run."""
+    config = SimpleNamespace(
+        hidden_size=HIDDEN, num_hidden_layers=24, n_layers_per_attn_res_block=6, _attn_implementation="eager"
+    )
+    model = _Model(config, (1, 3))
+    kernels = (fused._block_residual_fwd_kernel, fused._block_residual_bwd_kernel)
+    for kernel in kernels:
+        kernel.device_caches.clear()
+    warm_block_attention_residual(model)
+    warm = [_compiled_binaries(kernel) for kernel in kernels]
+    query = model.residuals[0].query
+    for blocks in range(5):
+        for partial_dtype in (torch.bfloat16, torch.float32):
+            for queries, positions in ((1, 1), (3, 17), (4, 64)):
+                block_states = torch.randn(1, positions, blocks, HIDDEN, device="cuda", dtype=torch.bfloat16)
+                partial = torch.randn(1, positions, HIDDEN, device="cuda", dtype=partial_dtype, requires_grad=True)
+                block_states.requires_grad_(True)
+                q = query.detach().expand(queries, HIDDEN)
+                block_attention_residual(block_states, partial, q, 1e-6).sum().backward()
+    assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a call compiled a binary the warm-up missed"
+    print("  no call compiles after the warm-up PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="block_attention_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "matches_the_matmul_residual", test_matches_the_matmul_residual)
+    record_check(checks, "no_call_compiles_after_the_warm_up", test_no_call_compiles_after_the_warm_up)
     return {"checks": checks}
 
 

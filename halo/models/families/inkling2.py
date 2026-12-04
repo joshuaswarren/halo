@@ -18,6 +18,7 @@ from halo.kernels.block_attention_residual import block_attention_residual
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -28,6 +29,13 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+
+# The residuals that run :func:`block_attention_residual` on CUDA.
+_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -62,6 +70,27 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     # [..., blocks, queries], normalized over the blocks
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+
+
+def warm_block_attention_residual(model: nn.Module) -> None:
+    """Compile the fused residual's kernel pair at load for each pairing its calls reach: run-dtype block states beside
+    a run-dtype partial state (a layer's attention input, the message residual) or an fp32 one (its MLP input), each
+    query dtype, and the 8-row state tile, plus the 16-row one where the model has eight or more blocks."""
+    residuals = [module for module in model.modules() if isinstance(module, _RESIDUAL_CLASSES)]
+    if not residuals or residuals[0].query.device.type != "cuda":
+        return
+    device = residuals[0].query.device
+    run_dtype = model.get_input_embeddings().weight.dtype
+    config = residuals[0].config
+    most_blocks = -(-config.num_hidden_layers // config.n_layers_per_attn_res_block)
+    hidden = config.hidden_size
+    for query_dtype in sorted({module.query.dtype for module in residuals}, key=str):
+        queries = torch.zeros(1, hidden, device=device, dtype=query_dtype)
+        for partial_dtype in sorted({run_dtype, torch.float32}, key=str):
+            for blocks in sorted({0, most_blocks}):
+                block_states = torch.zeros(1, 2, blocks, hidden, device=device, dtype=run_dtype, requires_grad=True)
+                partial = torch.zeros(1, 2, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+                block_attention_residual(block_states, partial, queries, 1e-6).sum().backward()
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -333,7 +362,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's load-time warm-up."""
+    register_kernel_warmup(warm_block_attention_residual)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
