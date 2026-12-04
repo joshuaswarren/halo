@@ -24,15 +24,21 @@ def _inputs(batch, length, seed):
         (batch, KV_HEADS, length, HEAD_DIM),
         (batch, KV_HEADS, length, HEAD_DIM),
         (batch, HEADS, length, EXTENT),
-        (batch, HEADS, length, 1),
     ]
     leaves = [torch.randn(s, device="cuda", generator=g, dtype=torch.bfloat16) for s in shapes]
+    # The sinks as the attention layer builds them: a [B, L, H] projection transposed, not contiguous.
+    leaves.append(
+        torch.randn(batch, length, HEADS, device="cuda", generator=g, dtype=torch.bfloat16)
+        .transpose(1, 2)
+        .unsqueeze(-1)
+    )
     dout = torch.randn(batch, length, HEADS, HEAD_DIM, device="cuda", generator=g, dtype=torch.bfloat16)
     return leaves, dout
 
 
 def _run(leaves, dout, mask, window, position_ids):
-    leaves = [t.clone().requires_grad_() for t in leaves]
+    # detach() keeps each input's layout, where clone() would make the sinks contiguous.
+    leaves = [t.detach().requires_grad_() for t in leaves]
     q, k, v, bias, sinks = leaves
     out, _ = kernel.inkling2_relative_flex_attention(
         None, q, k, v, mask, SCALING, sliding_window=window, position_bias=bias, sinks=sinks, position_ids=position_ids

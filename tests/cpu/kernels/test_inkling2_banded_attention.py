@@ -43,7 +43,7 @@ def reference(q, k, v, bias, sinks, first, valid):
     return (weights @ vv).transpose(1, 2)
 
 
-def check(name, length, window, starts_per_row, pad_tail, has_padding):
+def check(name, length, window, starts_per_row, pad_tail, has_padding, model_sinks=False):
     batch = len(starts_per_row)
     g = torch.Generator().manual_seed(length + batch)
     q = torch.randn(batch, H, length, D, generator=g)
@@ -51,6 +51,9 @@ def check(name, length, window, starts_per_row, pad_tail, has_padding):
     v = torch.randn(batch, KV, length, D, generator=g)
     bias = torch.randn(batch, H, length, E, generator=g)
     sinks = torch.randn(batch, H, length, 1, generator=g)
+    if model_sinks:
+        # As the attention layer builds them: a [B, L, H] projection transposed, the sequence stride the head count.
+        sinks = torch.randn(batch, length, H, generator=g).transpose(1, 2).unsqueeze(-1)
     first = torch.tensor([first_keys(s, length, window) for s in starts_per_row], dtype=torch.int32)
     valid = torch.ones(batch, length, dtype=torch.int32)
     if pad_tail:
@@ -58,7 +61,10 @@ def check(name, length, window, starts_per_row, pad_tail, has_padding):
     dout = torch.randn(batch, length, H, D, generator=g)
     results = []
     for use_kernel in (True, False):
-        leaves = [t.clone().requires_grad_() for t in (q, k, v, bias, sinks)]
+        leaves = [t.clone().requires_grad_() for t in (q, k, v, bias)]
+        # The sink leaf keeps the layout it arrived in; clone() would make it contiguous.
+        sink_leaf = sinks.detach().requires_grad_()
+        leaves.append(sink_leaf if model_sinks else sinks.clone().requires_grad_())
         if use_kernel:
             out = BandedAttention.apply(*leaves, first, valid, SCALING, has_padding)
         else:
@@ -76,6 +82,7 @@ check("interior-window", 256, 96, [[0]], 0, False)
 check("interior-full", 256, None, [[0]], 0, False)
 check("documents", 256, None, [[0, 130], [0, 40, 200]], 0, False)
 check("padded-partial", 200, 96, [[0, 120]], 10, True)
+check("model-layout sinks", 256, 96, [[0, 70]], 0, False, model_sinks=True)
 print("{_MARKER}" + "|".join(findings))
 """
 
