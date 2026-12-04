@@ -363,8 +363,8 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     with kernel_on_cpu(calls):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
         # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only, on the single-row graph and on the batched one.
-        assert len(calls) == 4
+        # forward-only, unpadded and padded, on the single-row graph and on the batched one.
+        assert len(calls) == 8
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for row in rows:
                 for train in (True, False):
@@ -374,6 +374,61 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                     if train:
                         logits.float().square().mean().backward()
                     assert len(calls) == _layer_calls(model)
+
+
+def _cuda(*shape, dtype=torch.bfloat16):
+    return torch.zeros(shape, dtype=dtype).as_subclass(CudaLike)
+
+
+def test_supported_cuda_inputs_take_the_banded_kernels(monkeypatch):
+    """Each query's first key (document start or window edge), the keys' padding, and the masked variant on a mask."""
+    seen = []
+
+    def banded(query, key, value, position_bias, sinks, first, valid, scaling, has_padding):
+        seen.append((first.tolist(), valid.tolist(), has_padding))
+        return torch.zeros(query.shape[0], query.shape[2], query.shape[1], query.shape[3], dtype=query.dtype)
+
+    monkeypatch.setattr(kernel.BandedAttention, "apply", banded)
+    q, k, v = _cuda(1, 4, 10, 128), _cuda(1, 2, 10, 128), _cuda(1, 2, 10, 128)
+    position_ids = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3, 4, 5]])
+    padding = torch.ones(1, 10, dtype=torch.long)
+    padding[0, -2:] = 0
+    for mask in (None, padding):
+        out, _ = kernel.inkling2_relative_flex_attention(
+            None,
+            q,
+            k,
+            v,
+            mask,
+            0.1,
+            sliding_window=3,
+            position_bias=_cuda(1, 4, 10, 8),
+            sinks=_cuda(1, 4, 10, 1),
+            position_ids=position_ids,
+        )
+        assert out.shape == (1, 10, 4, 128)
+    first = [[0, 0, 0, 1, 4, 4, 4, 5, 6, 7]]
+    assert seen == [(first, [[1] * 10], False), (first, [[1] * 8 + [0, 0]], True)]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"dtype": torch.float32},
+        {"key_dtype": torch.float16},
+        {"head_dim": 96},
+        {"cpu": True},
+    ],
+    ids=["fp32", "mixed dtypes", "head width 96", "cpu"],
+)
+def test_inputs_the_banded_kernels_cannot_take_stay_on_flex(case):
+    dtype, head_dim = case.get("dtype", torch.bfloat16), case.get("head_dim", 128)
+    q = _cuda(1, 4, 10, head_dim, dtype=dtype)
+    k = _cuda(1, 2, 10, head_dim, dtype=case.get("key_dtype", dtype))
+    if case.get("cpu"):
+        q, k = q.as_subclass(torch.Tensor), k.as_subclass(torch.Tensor)
+    assert kernel.banded_attention_supported(_cuda(1, 4, 10, 128), _cuda(1, 2, 10, 128), _cuda(1, 2, 10, 128))
+    assert not kernel.banded_attention_supported(q, k, k)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():

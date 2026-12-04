@@ -5,6 +5,7 @@ KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import NamedTuple
 
@@ -14,6 +15,8 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.kernels.inkling2_banded_attention import BandedAttention, banded_attention_supported
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +146,27 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def _banded_keys(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The banded kernels' ``first`` and ``valid``, int32 ``[batch, seq]``, cached beside the block masks."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("banded", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    if padding_mask is None:
+        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32).contiguous()
+    cache[key] = (padding_mask, (first, valid))
+    return first, valid
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -209,6 +233,20 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if banded_attention_supported(query, key, value):
+        first, valid = _banded_keys(position_ids, attention_mask, sliding_window, batch, length)
+        out = BandedAttention.apply(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            position_bias.contiguous(),
+            sinks,
+            first,
+            valid,
+            scaling,
+            attention_mask is not None,
+        )
+        return out, None
     block_mask = _batched_block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -284,7 +322,10 @@ def warm_inkling2_relative_flex_kernels(
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
         # Dynamo specializes a batch axis of size 1, so the single-row graph and the batched one are warmed apart.
         for batch in (1, 2):
-            for records_grad in (True, False):
+            # A padding mask takes the banded kernels' masked variant, a compilation of its own.
+            padded = torch.ones(batch, seq, dtype=torch.long, device=device)
+            padded[:, -1] = 0
+            for records_grad, padding_mask in itertools.product((True, False), (None, padded)):
 
                 def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
                     return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
@@ -294,7 +335,7 @@ def warm_inkling2_relative_flex_kernels(
                     zeros(batch, call.heads, seq, call.head_dim),
                     zeros(batch, call.kv_heads, seq, call.head_dim),
                     zeros(batch, call.kv_heads, seq, call.head_dim),
-                    None,
+                    padding_mask,
                     call.scaling,
                     # Laid out as the relative-logits patch emits it, contiguous: the compiled graph guards on the strides.
                     position_bias=zeros(batch, call.heads, seq, call.extent),
@@ -304,6 +345,6 @@ def warm_inkling2_relative_flex_kernels(
                 if records_grad:
                     out.sum().backward()
     logger.info(
-        f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (single-row and "
-        "batched, training and forward-only)"
+        f"Compiled the {INKLING2_RELATIVE_FLEX} attention kernels of {len(calls)} call(s) (single-row and batched, "
+        "training and forward-only, unpadded and padded)"
     )
