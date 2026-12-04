@@ -13,6 +13,23 @@ Per-axis support: the Muse Glimmer row of the [compatibility matrix](README.md#c
 
 The checkpoint's keys are the module paths, so no conversion mapping is involved. The release's drafter, `meta-models/Muse-Glimmer-30B-assistant` (`muse_glimmer_assistant`), is a separate checkpoint that reads five of the decoder's hidden states. Halo does not train it.
 
+## Kernels
+
+`apply_family_patches` installs the family's patches (`halo/models/families/muse_glimmer.py`), each with a load-time
+warm-up, so no kernel compiles mid-run. CPU states keep the upstream forwards.
+
+- **MLP.** On CUDA, `act_fn(gate) * up` runs on the fused GLU kernel pair the MoE layers use
+  (`halo/kernels/fused_glu.py`), one pass each way where the eager SiLU, product and backward take five. At the
+  release's widths and 8,192 tokens one MLP's forward and backward takes 35.6 ms against 36.2 on one RTX PRO 6000
+  (HF job `6b1259d2eac0109646ad6475`).
+- **Norms.** Every Muse Glimmer RMS norm runs on one Triton kernel pair (`halo/kernels/offset_rms_norm.py`):
+  `x * rsqrt(mean(x²) + eps) * (offset + w)` in fp32, rounded once to the states' dtype. That covers the four `1 + w`
+  sandwich norms of each layer (`offset` 1) and the weightless query, key and embedding norms. A query or key in the
+  attention's transposed layout runs in its contiguous layout and comes back as the same view. The eager form casts,
+  squares, averages, scales, multiplies and casts back, with as many passes in backward. At 8,192 tokens a sandwich
+  norm's forward and backward takes 0.64 ms against 4.98, the query norm's 0.44 against 2.61 (HF job
+  `6b125aeceac0109646ad66bc`). A trainable norm weight takes an eager reduction for its gradient; LoRA runs freeze it.
+
 ## Loading
 
 The release loads whole as `MuseGlimmerForConditionalGeneration` and trains on the generic dense path under FSDP2. transformers maps no causal-LM class for `muse_glimmer` or `muse_glimmer_text`, so `text_only_model: true` is refused, and every recipe loads the tower too. Text rows never reach it, so its parameters get no gradient ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)). After a 6-step full fine-tune on the release, the 809 tensors outside the language model (tower and projector) saved bit for bit as they shipped ([Status](#status)).
