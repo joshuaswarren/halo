@@ -58,10 +58,42 @@ def test_matches_peft_with_dropout():
     print("  fused LoRA linear matches PEFT with dropout PASS")
 
 
+def test_matches_peft_with_upcast_adapters_under_autocast():
+    """PEFT's default: a bf16 base, the adapters upcast to fp32, the step under bf16 autocast as the trainers run
+    it. No dropout, so the two paths compute the same values."""
+    torch.manual_seed(0)
+    base = nn.Sequential(nn.Linear(HIDDEN, WIDTH, bias=False)).cuda().bfloat16()
+    peft = get_peft_model(base, LoraConfig(r=RANK, lora_alpha=2 * RANK, lora_dropout=0.0, target_modules=["0"]))
+    layer = peft.base_model.model[0]
+    assert layer.lora_A["default"].weight.dtype == torch.float32
+    nn.init.normal_(layer.lora_B["default"].weight, std=0.02)
+    peft.train()
+    x = torch.randn(1, TOKENS, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(1, TOKENS, WIDTH, device="cuda")
+    results = []
+    for fused in (True, False):
+        type(layer).forward = (
+            peft_lora_linear._lora_linear_forward if fused else peft_lora_linear.UPSTREAM_LORA_LINEAR_FORWARD
+        )
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                assert (peft_lora_linear._fused_adapter(layer, x, (), {}) == "default") or not fused
+                results.append(_step(peft, layer, x, weights, checkpointed=False))
+        finally:
+            peft_lora_linear.patch_peft_lora_linear()
+    for part, (got, want) in enumerate(zip(*results, strict=True)):
+        assert got.dtype == want.dtype, f"tensor {part}: {got.dtype} against {want.dtype}"
+        err = ((got.float() - want.float()).abs().max() / want.float().abs().max()).item()
+        log(f"  upcast adapters tensor {part}: max error over max magnitude {err:.2e}")
+        assert err < 2e-2, f"upcast adapters tensor {part} differs: {err:.2e}"
+    print("  fused LoRA linear matches PEFT with upcast adapters under autocast PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="peft_lora_linear", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "matches_peft_with_dropout", test_matches_peft_with_dropout)
+    record_check(checks, "matches_peft_with_upcast_adapters", test_matches_peft_with_upcast_adapters_under_autocast)
     return {"checks": checks}
 
 

@@ -84,6 +84,17 @@ def test_a_frozen_linear_base_with_one_adapter_is_fused():
     assert _takes(layer) == "default"
 
 
+@pytest.mark.parametrize("autocast", [True, False])
+def test_fp32_adapters_over_a_bf16_base_are_fused_only_under_bf16_autocast(autocast, monkeypatch):
+    """PEFT's default upcast adapters, as the bf16 mixed-precision trainers run them."""
+    layer = _layer(torch.float32)
+    layer.base_layer.to(torch.bfloat16)
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device_type: autocast)
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device_type: torch.bfloat16)
+    x = torch.zeros(1, 2, IN, dtype=torch.bfloat16).as_subclass(CudaLike)
+    assert _takes(layer, x) == ("default" if autocast else None)
+
+
 @pytest.mark.parametrize(
     "change",
     ["trainable base", "dora", "disabled", "cpu", "dtype", "autocast"],

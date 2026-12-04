@@ -3,7 +3,10 @@
 ``addmm(lora_dx, grad, W)`` adds the base's input gradient to the adapter's. PEFT runs ``base + B(A(dropout(x))) *
 scaling`` as separate passes: the scaling multiply and the add over every ``[tokens, out]`` output, both again in
 backward, and an add of the two input gradients. Dropout is the same ``native_dropout`` call PEFT's ``nn.Dropout``
-makes, so the masks, the RNG it draws and a checkpoint's recompute are PEFT's."""
+makes, and a checkpoint's recompute draws the same mask again. With adapters at ``x``'s dtype the masks are PEFT's.
+PEFT's default fp32 adapters under autocast at ``x``'s dtype, as the trainers' bf16 mixed precision runs them, take
+the adapter matmuls in that dtype as autocast does, with the dropout on ``x`` itself where PEFT drops an fp32 copy:
+the same values once rounded, from the same distribution, without the two casts."""
 
 import torch
 import torch.nn.functional as F
@@ -20,7 +23,8 @@ UPSTREAM_LORA_LINEAR_FORWARD = lora_layer.Linear.forward
 
 class _LoraLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, lora_a, lora_b, scaling, p):
+    def forward(ctx, x, weight, bias, lora_a_param, lora_b_param, scaling, p):
+        lora_a, lora_b = lora_a_param.to(x.dtype), lora_b_param.to(x.dtype)
         rows = x.reshape(-1, x.shape[-1])
         base = F.linear(rows, weight, bias)
         dropped, mask = _dropout(rows, p, True) if p > 0 else (rows, None)
@@ -35,6 +39,7 @@ class _LoraLinear(torch.autograd.Function):
             lora_b,
         )
         ctx.scaling, ctx.p, ctx.x_shape = scaling, p, x.shape
+        ctx.adapter_dtype = lora_a_param.dtype
         return out.view(*x.shape[:-1], out.shape[-1])
 
     @staticmethod
@@ -42,8 +47,8 @@ class _LoraLinear(torch.autograd.Function):
         dropped, h, mask, weight, lora_a, lora_b = ctx.saved_tensors
         g = grad.reshape(-1, grad.shape[-1])
         dh = (g @ lora_b) * ctx.scaling
-        d_lora_b = (g.t() @ h) * ctx.scaling if h is not None else None
-        d_lora_a = dh.t() @ dropped if dropped is not None else None
+        d_lora_b = ((g.t() @ h) * ctx.scaling).to(ctx.adapter_dtype) if h is not None else None
+        d_lora_a = (dh.t() @ dropped).to(ctx.adapter_dtype) if dropped is not None else None
         dx = None
         if ctx.needs_input_grad[0]:
             lora_dx = dh @ lora_a
@@ -58,8 +63,9 @@ def _plain(tensor: torch.Tensor | None) -> bool:
 
 
 def _fused_adapter(layer: lora_layer.Linear, x: torch.Tensor, args: tuple, kwargs: dict) -> str | None:
-    """The one active vanilla adapter the fused function computes exactly as PEFT does, or None for PEFT's forward:
-    a frozen ``nn.Linear`` base, bias-free ``nn.Linear`` adapters, all at ``x``'s dtype, plain tensors on CUDA."""
+    """The one active vanilla adapter the fused function computes as PEFT does, or None for PEFT's forward: a frozen
+    ``nn.Linear`` base at ``x``'s dtype, bias-free ``nn.Linear`` adapters at it or under autocast to it, plain tensors on
+    CUDA."""
     if args or kwargs or layer.disable_adapters or layer.merged or not x.is_cuda or layer.fan_in_fan_out:
         return None
     active = [name for name in layer.active_adapters if name in layer.lora_A]
@@ -78,10 +84,15 @@ def _fused_adapter(layer: lora_layer.Linear, x: torch.Tensor, args: tuple, kwarg
         return None
     if type(dropout) not in (nn.Dropout, nn.Identity) or (isinstance(dropout, nn.Dropout) and dropout.p >= 1):
         return None
-    tensors = (base.weight, base.bias, lora_a.weight, lora_b.weight)
-    if not all(_plain(t) for t in tensors) or any(t is not None and t.dtype != x.dtype for t in tensors):
+    if not all(_plain(t) for t in (base.weight, base.bias, lora_a.weight, lora_b.weight)):
         return None
-    if torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type) != x.dtype:
+    autocast = torch.is_autocast_enabled(x.device.type)
+    if autocast and torch.get_autocast_dtype(x.device.type) != x.dtype:
+        return None
+    if any(t is not None and t.dtype != x.dtype for t in (base.weight, base.bias)):
+        return None
+    adapters = {lora_a.weight.dtype, lora_b.weight.dtype}
+    if adapters != {x.dtype} and not (autocast and len(adapters) == 1):
         return None
     return name
 
