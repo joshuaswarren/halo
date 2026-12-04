@@ -203,5 +203,54 @@ def test_hf_loss_path_numerics_unchanged_on_cpu(patched):
     assert torch.equal(patched_loss, reference)
 
 
+def test_flce_flag_installs_the_backward_nosync_patch(monkeypatch):
+    """A flce_default family sets ``cross_entropy=False``, so the backward no-sync patch must run on the FLCE flag
+    itself — before this, the ``torch.equal(grad_output, 1.0)`` host sync stayed on every FLCE backward."""
+    import halo.model_loading.liger.applier as applier_mod
+    from halo.model_loading.liger.family_specs import LigerFamilySpec
+
+    calls = []
+    monkeypatch.setattr(applier_mod, "patch_flce_backward_sync", lambda: calls.append("flce_bwd"))
+    monkeypatch.setattr(applier_mod, "patch_loss_utils_cross_entropy", lambda: calls.append("ce"))
+    monkeypatch.setattr(applier_mod, "apply_fused_modules", lambda *a, **k: [])
+    monkeypatch.setattr(applier_mod, "apply_fused_modules_to_model", lambda *a, **k: [])
+
+    spec = LigerFamilySpec(
+        model_types=("a_flce_family",),
+        modeling_module="halo.model_loading.liger.family_specs",
+        causal_lm=("NoSuchForCausalLM",),
+        flce_default=True,
+    )
+    applier_mod.LigerApplier(spec)()
+    assert calls == ["flce_bwd"]
+
+    calls.clear()
+    spec_ce = LigerFamilySpec(
+        model_types=("a_ce_family",),
+        modeling_module="halo.model_loading.liger.family_specs",
+        causal_lm=("NoSuchForCausalLM",),
+        flce_default=False,
+    )
+    applier_mod.LigerApplier(spec_ce)()
+    assert calls == ["ce"], "CE-default families keep the scoped loss_utils patch"
+
+
+def test_patch_flce_backward_sync_swaps_the_ops_function():
+    """The patch must reach the name the autograd backward resolves: the module attribute on
+    ``liger_kernel.ops.fused_linear_cross_entropy``, which its ``backward`` looks up per call."""
+    from liger_kernel.ops import fused_linear_cross_entropy as flce_ops
+
+    from halo.model_loading.liger.cross_entropy import patch_flce_backward_sync
+
+    original = flce_ops.fused_linear_cross_entropy_backward
+    try:
+        patch_flce_backward_sync()
+        assert flce_ops.fused_linear_cross_entropy_backward is not original
+        assert getattr(flce_ops.fused_linear_cross_entropy_backward, "_halo_no_sync", False)
+        patch_flce_backward_sync()  # idempotent
+    finally:
+        flce_ops.fused_linear_cross_entropy_backward = original
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
