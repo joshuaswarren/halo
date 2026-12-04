@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-gpt-oss"
+track: "opt-inkling"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Integration preview: all six optimization branches stacked on the competition base"
+title: "Inkling-2-Mini SFT step time: fused forward kernels plus launch-count cuts, 2.42x geomean"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Preview integration branch stacking all six hardened optimization branches on the competition base: CPU data-prep, Inkling-2 SFT (fused softcap head CE, frozen-bank dequant reuse, batched flex attention), Gemma-4 SFT, fused LoRA DPO/SMPO, Nemotron hybrid-dense SFT, and the EP overlap + weight-sync work (two-chunk DeepEP all-to-all overlap, batched double-buffered dense all-gathers). Not a submission itself — each branch submits separately."
+description: "Fused forward kernels and host-side launch reductions stacked on the competition base. On Inkling-2-Mini the softcapped SwiGLU, message gate, block attention residual, short convolutions, attention L2 clips and output gate run as fused CUDA kernels; the head scores through Liger's fused linear cross-entropy; FlexAttention runs a 128x128 cc12.x tile with head-major relative logits; frozen expert banks dequantize once per recompute and prefetch beside the dispatch. Cross-row: multi-tensor fused AdamW on sm_90/sm_120, a _foreach fp32-param pass and dtype-grouped _foreach grad clipping, one stacked fp64 Liger-CE readback instead of three .item() syncs, a _foreach expert-grad divide, batched gpt_oss aux-loss, one grouped GEMM for GptOss's gate+up, two-chunk EP dispatch/combine overlap, ~1 GiB batched weight-push all-gathers, fused PEFT LoRA epilogues on every dense LoRA row, fused Muse Glimmer norms and GLU, chunked preference log-prob scoring, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 32768x1"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/inkling2-small-sft-lora-ep4.yaml"        # path of the configuration it uses, if any
-  gpus: 4           # GPUs it needs, 1 to 8, on one node
-  hardware: "B300"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x8"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
+  gpus: 1           # GPUs it needs, 1 to 8, on one node
+  hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 8     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,66 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1430.0
+  value: 3460.9
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.4202 (+142.02%):
+    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
+    1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 53.6/50.8; seq 1k, largest batch that fits (8) 84.2/61.5; seq 2k, batch 1 58.0/52.3; seq 2k, largest batch
+    that fits (5) 92.9/64.6; seq 4k, batch 1 66.7/55.4; seq 4k, largest batch that fits (2) 84.2/61.5; seq 8k, batch 1 84.2/61.5;
+    seq 8k, largest batch that fits (1) 84.2/61.5; seq 16k, batch 1 -/73.8; seq 16k, largest batch that fits (1) -/73.8; seq
+    32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head:
+    seq 1k, batch 1 46.1/43.9; seq 1k, largest batch that fits (8) 50.7/46.1; seq 2k, batch 1 47.2/44.1; seq 2k, largest batch
+    that fits (5) 51.6/46.1; seq 4k, batch 1 47.5/44.1; seq 4k, largest batch that fits (2) 50.0/46.3; seq 8k, batch 1 50.2/45.2;
+    seq 8k, largest batch that fits (1) 50.2/45.2; seq 16k, batch 1 -/48.0; seq 16k, largest batch that fits (1) -/48.0; seq
+    32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window,
+    base/head: seq 1k, batch 1 51.5/46.5; seq 1k, largest batch that fits (8) 71.6/53.4; seq 2k, batch 1 53.2/46.8; seq 2k,
+    largest batch that fits (5) 77.8/55.7; seq 4k, batch 1 57.7/48.3; seq 4k, largest batch that fits (2) 69.8/54.2; seq 8k,
+    batch 1 70.2/53.5; seq 8k, largest batch that fits (1) 70.2/53.5; seq 16k, batch 1 -/66.6; seq 16k, largest batch that
+    fits (1) -/66.6; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median
+    and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.6; seq 1k, largest batch
+    that fits (8) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (5) 0.4 (0.4
+    to 0.4)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch
+    1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (- to -)/0.2; seq
+    16k, largest batch that fits (1) - (- to -)/0.2; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) -
+    (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held
+    a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240,
+    as the first base repeat; seq 1k, largest batch that fits (8) 240/240, as the first base repeat; seq 2k, batch 1 240/240,
+    as the first base repeat; seq 2k, largest batch that fits (5) 240/240, as the first base repeat; seq 4k, batch 1 240/240,
+    as the first base repeat; seq 4k, largest batch that fits (2) 240/240, as the first base repeat; seq 8k, batch 1 240/240,
+    as the first base repeat; seq 8k, largest batch that fits (1) 240/240, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 776.0
+    value: 1568.8
+  - label: seq 1k, largest batch that fits (8)
+    baseline: 1584.1
+    value: 4542.0
+  - label: seq 2k, batch 1
+    baseline: 1384.8
+    value: 3035.4
+  - label: seq 2k, largest batch that fits (5)
+    baseline: 1598.9
+    value: 4305.9
+  - label: seq 4k, batch 1
+    baseline: 1630.1
+    value: 3878.6
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 1667.0
+    value: 4169.1
+  - label: seq 8k, batch 1
+    baseline: 1653.5
+    value: 3949.3
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 1653.5
+    value: 3949.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +142,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: ""
+  dataset_reason: "the reference row pins UltraChat as its workload"
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -105,7 +153,7 @@ finetune:
   checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
   recipe: ""            # path of the Halo config you trained with
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 32768x1"           # the training command you ran. Its seed goes in result.seed.
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x8"           # the training command you ran. Its seed goes in result.seed.
   dataset: "HuggingFaceH4/ultrachat_200k"           # where your FULL training dataset is, on HuggingFace
   dataset_code: ""      # path of the code that generated it
   generated_with: []    # models that generated the data, each as "<service>: <model>"
@@ -155,11 +203,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Devin", model: "devin/swe-2-high"}]
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "The result block above is the headline row's full sweep at head dd42c333. This branch extends it with the verified dense-LoRA update plus commits on gpt_oss-, expert-parallel- and GRPO-only paths the row never runs. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
+limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions are model-specific; other models keep only the cross-row changes (optimizer, clipping, CE readback, LoRA, CPU data-prep), whose gain varies by row. Peak-memory cuts (about 23 GiB at seq 1k batch 8) come from the fused head CE and bank reuse; seq 32k fits on neither side."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}

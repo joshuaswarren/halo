@@ -5,62 +5,74 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: opt-gpt-oss
-- Model: openai/gpt-oss-20b
+- Track: opt-inkling
+- Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gpt-oss-20b-sft-ep8
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
+- Best-use tracks: none
 - Team lead: @joshuaswarren
 - Branch of the public fork that holds the final code: opt-stack-preview
 
 ## What changed and why
 
-Preview integration branch: all six hardened optimization branches stacked on the competition base, so a
-single checkout carries every optimization for sweep measurement. Not a submission itself — each branch
-submits separately. The stack:
+The branch stacks fused CUDA kernels for Inkling-2-Mini's forward with host-side launch reductions that
+every row shares.
 
-- **CPU data-prep** (opt-cpu-prep): batch-level text processing off the per-sample path.
-- **Inkling-2 SFT** (opt-inkling): softcap/truncated-vocab scoring through Liger's fused linear
-  cross-entropy with byte-budgeted row chunks (upstream's default shards a 200k-vocab head into ~64 skinny
-  GEMMs that fall to sm80 split-K on Blackwell), frozen-bank dequant reuse under checkpoint recompute, one
-  batched flex-attention call per layer, and the ``gate_up`` bank dequantized on a side stream beside the
-  dispatch all-to-all.
-- **Gemma-4 SFT** (opt-gemma): Liger family-spec coverage for the A4B hybrid.
-- **Fused LoRA DPO/SMPO** (opt-lora-fused): chunked preference logps and self-distillation loss paths.
-- **Nemotron hybrid-dense SFT** (opt-hybrid-dense): hybrid dense/MoE family support.
-- **EP overlap + weight-sync** (opt-ep-overlap): the MoE dispatch/combine span runs as two token chunks on
-  a per-device side stream so each chunk's all-to-all hides under the other's expert GEMMs, gated on the
-  group-minimum tokens/rank the capacity all-reduce carries; and the dense weight push batches ``Shard(0)``
-  params into one ``all_gather`` per ~1 GiB with the next batch's gather in flight on a side stream while
-  the previous drains.
+On Inkling-2-Mini, the base runs each layer as dozens of small eager ops on a Blackwell GPU that idles
+between them. The stack fuses the softcapped SwiGLU, the message gate, the block attention residual, the
+static and dynamic short convolutions, and the attention L2 clips and output gate into single kernel
+launches. The LM head scores through Liger's fused linear cross-entropy instead of materializing logits,
+FlexAttention runs a 128x128 cc12.x forward tile with head-major relative logits, and the frozen expert
+banks dequantize once per activation-checkpoint recompute and prefetch beside the expert dispatch.
 
-The seam between the Inkling-2 frozen-bank prefetch and the two-chunk overlap resolves through the
-per-stream-ID sync in ``frozen_banks.py``: whichever stream runs the expert GEMMs — main or the two-chunk
-side stream — waits on the prefetch stream once, so a chunked layer still gets its bank overlap.
+The cross-row work cuts the per-step launch count and the host syncs that stall compute-bound rows: a
+multi-tensor fused AdamW launch on sm_90 and sm_120, a ``_foreach`` pass for fp32 params, dtype-grouped
+``_foreach`` grad clipping, one stacked fp64 readback for the Liger-CE mask statistics instead of three
+``.item()`` syncs, a ``_foreach`` expert-grad divide, batched gpt_oss auxiliary-loss reductions, one
+grouped GEMM for GptOss's gate and up projections, fused PEFT LoRA forward and backward epilogues on every
+dense LoRA row, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline. EP rows get a
+two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
 
 ## Result
 
-Not measured yet: the stack is queued for the reference rows' ``compare.py measure`` once GPU access is
-available.
+Tokens per second per GPU on reference row inkling2-mini-sft-lora-1gpu, 25 steps after one discarded
+warm-up launch, 3 interleaved repeats per side, seed 42, on one RTX 6000 PRO. Geometric mean over the 7
+points both sides fit: 1,430.0 to 3,460.9, a gain of 2.4202 (+142.0%), every measured point outside noise
+and every check (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passing on
+every repeat.
+
+- seq 1k, batch 1: 776.0 → 1,568.8; seq 1k, batch 8: 1,584.1 → 4,542.0
+- seq 2k, batch 1: 1,384.8 → 3,035.4; seq 2k, batch 5: 1,598.9 → 4,305.9
+- seq 4k, batch 1: 1,630.1 → 3,878.6; seq 4k, batch 2: 1,667.0 → 4,169.1
+- seq 8k, batch 1: 1,653.5 → 3,949.3
+- seq 16k, batch 1: does not fit on the base; the head runs it at 3,537.6
+- seq 32k, batch 1: fits on neither side
+
+Peak allocated memory falls on every shared point (84.2 to 61.5 GiB at seq 1k batch 8); the head's
+16k fit is the memory win, not a rate comparison. The manifest's ``conditions`` and ``points`` fields
+carry the same numbers with the per-point memory, timing, and gradient-norm detail; the measured result
+JSON sits at ``competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json``.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x8
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One GPU, RTX 6000 PRO, about 8 minutes including the row's data build; the command builds the row's data
+when it is missing and runs on the base commit unchanged.
 
 ## What it builds on
 
-Liger-Kernel's fused linear cross-entropy, already a Halo dependency; nothing else.
+Liger-Kernel's fused linear cross-entropy and PyTorch's FlexAttention, both already Halo dependencies;
+nothing else.
 
 ## Limits
 
-Every optimization keeps its own gates and fallbacks from its branch; none is measured on hardware yet.
+The Inkling-2 fusions are model-specific: other models keep only the cross-row changes, whose gain varies
+by row. Everything was measured on Blackwell; the cc12.x tile choices have no sm_90 counterpart
+measurement. Seq 32k fits on neither side.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @joshuaswarren, 2026-12-03
