@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 import threading
 from collections.abc import Callable
 
@@ -122,15 +123,47 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     return scoped
 
 
+def _adaptive_skip_free_bytes() -> int:
+    """Free VRAM under which a checkpointed layer keeps its checkpoint. Above the line the call runs uncheckpointed —
+    its activations stay allocated through backward — so the held set grows only while the device can afford it."""
+    try:
+        return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "20")) * (1 << 30))
+    except ValueError:
+        return 20 << 30
+
+
+def _adaptive_checkpoint(inner: Callable, min_free_bytes: int) -> Callable:
+    """Outermost wrap on a checkpoint function: a call arriving while the device still holds ``min_free_bytes`` runs
+    the function directly — the layer's activations stay on the graph, no recompute ever runs for it. Under the line
+    the checkpoint applies, so skipped layers are committed but the remaining stack keeps the memory profile the run
+    asked for. ``HALO_CKPT_SKIP_FREE_GIB`` sets the line; a huge value disables skipping."""
+    if getattr(inner, "_adaptive_ckpt", False):
+        return inner
+
+    @functools.wraps(inner)
+    def adaptive(function: Callable, *args, **kwargs):
+        if (
+            torch.is_grad_enabled()
+            and torch.cuda.is_available()
+            and torch.cuda.mem_get_info()[0] > min_free_bytes
+        ):
+            return function(*args, **kwargs)
+        return inner(function, *args, **kwargs)
+
+    adaptive._adaptive_ckpt = True
+    return adaptive
+
+
 def install_recompute_scopes(model) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
+    min_free = _adaptive_skip_free_bytes()
     installed = 0
     for module in model.modules():
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        module._gradient_checkpointing_func = _adaptive_checkpoint(scoped_checkpoint_func(inner), min_free)
         installed += 1
     return installed
 
@@ -197,7 +230,8 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
         )
     _rescope_on_reenable(model)
     logger.info(
-        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
+        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers}, "
+        f"adaptive checkpoint skip while >{_adaptive_skip_free_bytes() / (1 << 30):.0f} GiB free)"
     )
 
 
