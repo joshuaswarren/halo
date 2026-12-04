@@ -47,9 +47,12 @@ class _LoraLinear(torch.autograd.Function):
     def backward(ctx, grad):
         dropped, h, mask, weight, lora_a, lora_b = ctx.saved_tensors
         g = grad.reshape(-1, grad.shape[-1])
-        dh = (g @ lora_b) * ctx.scaling
-        d_lora_b = ((g.t() @ h) * ctx.scaling).to(ctx.adapter_dtype) if h is not None else None
-        d_lora_a = (dh.t() @ dropped).to(ctx.adapter_dtype) if dropped is not None else None
+        # One launch each: the scaling rides addmm's alpha, and upcast adapters take their gradients in their own
+        # dtype from the GEMM (fp32 accumulation kept), not as a bf16 product cast after it.
+        dh = torch.empty((g.shape[0], lora_b.shape[1]), device=g.device, dtype=g.dtype)
+        dh.addmm_(g, lora_b, beta=0, alpha=ctx.scaling)
+        d_lora_b = _grad_mm(g.t(), h, ctx.adapter_dtype).mul_(ctx.scaling) if h is not None else None
+        d_lora_a = _grad_mm(dh.t(), dropped, ctx.adapter_dtype) if dropped is not None else None
         dx = None
         if ctx.needs_input_grad[0]:
             lora_dx = dh @ lora_a
@@ -57,6 +60,15 @@ class _LoraLinear(torch.autograd.Function):
                 lora_dx = torch.ops.aten.native_dropout_backward(lora_dx, mask, 1.0 / (1.0 - ctx.p))
             dx = lora_dx.addmm_(g, weight).view(ctx.x_shape)
         return dx, None, None, d_lora_a, d_lora_b, None, None
+
+
+def _grad_mm(a: torch.Tensor, b: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``a @ b`` in ``dtype``: on CUDA a half-precision product writes fp32 straight from the GEMM."""
+    if dtype == a.dtype:
+        return a @ b
+    if a.is_cuda and dtype == torch.float32:
+        return torch.mm(a, b, out_dtype=dtype)
+    return (a @ b).to(dtype)
 
 
 def _plain(tensor: torch.Tensor | None) -> bool:
