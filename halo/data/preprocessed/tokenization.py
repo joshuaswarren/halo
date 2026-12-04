@@ -22,11 +22,20 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    _PACK_BATCH_ROWS,
+    _TRL_PACKERS,
+    coordinated_dataset_operation,
+    coordinated_filter,
+    coordinated_map,
+    coordinated_pack,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.fast_tokenize import text_map_operation
+from halo.data.preprocessed.fused_text_pack import fused_pack_cache_file_name, fused_text_pack_operation
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
@@ -285,6 +294,59 @@ def tokenize_dataset(
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def tokenize_and_pack_dataset(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str = "train",
+) -> Dataset:
+    """``tokenize_dataset`` fused with ``coordinated_pack``: the shard workers pack the same whole
+    ``_PACK_BATCH_ROWS`` blocks while the rows are still in memory, so the tokenized split never materializes.
+    Only for the packed raw-text bake without completion labels — that bake's map runs between the two stages."""
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    if config.packing_strategy not in _TRL_PACKERS:
+        raise ValueError(
+            f"Invalid packing strategy {config.packing_strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}."
+        )
+    logger.info(f"Tokenizing and packing {split_name} split ({len(dataset)} examples)...")
+    operation = functools.partial(
+        fused_text_pack_operation,
+        dataset,
+        _row_processor(config, tokenizer, None),
+        config.text_field,
+        _TRL_PACKERS[config.packing_strategy],
+        _PACK_BATCH_ROWS,
+        config.max_length,
+        split_name=split_name,
+        cause=(
+            "a wrong field name (check conversation_field / text_field) or an "
+            "assistant_message_template that does not match the rendered assistant turn"
+        ),
+    )
+    try:
+        packed = coordinated_dataset_operation(
+            operation,
+            dataset=dataset,
+            operation_name=f"tokenizing and packing the {split_name} split",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            cache_file_name=fused_pack_cache_file_name(dataset, config, tokenizer, split_name),
+        )
+    except Exception:
+        logger.warning("fused tokenize+pack failed; running the two-stage tokenize->pack", exc_info=True)
+        tokenized = tokenize_dataset(dataset, tokenizer, config, split_name)
+        return coordinated_pack(
+            tokenized,
+            seq_length=config.max_length,
+            strategy=config.packing_strategy,
+            split=split_name,
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
+    # coordinated_pack's own restore: the documents' default format, its columns joined by the packer-added ones.
+    added = [name for name in packed.column_names if name != "input_ids"]
+    return packed.with_format(None, columns=["input_ids"] + added, output_all_columns=False)
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:
