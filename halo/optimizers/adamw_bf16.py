@@ -434,6 +434,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        # The plain-AdamW updates of fp32 params share a launch-width _foreach pass per hyperparameter tuple; the
+        # skip step keeps its per-parameter select, as a skipped step is rare.
+        wide_updates: dict[tuple, list[tuple[Tensor, Tensor, Tensor, Tensor]]] = defaultdict(list)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -494,12 +497,28 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
                     # A select, as a non-finite gradient survives multiplication by zero.
                     grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
+                if skip is None:
+                    wide_updates[(beta1, beta2, step_size, bc2_sqrt, wd_factor, eps)].append(
+                        (p_data, exp_avg, exp_avg_sq, grad_fp32)
+                    )
+                    continue
                 exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
                 exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
                 if group["weight_decay"] != 0.0:
                     p_data.mul_(p_decay)
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
+
+        for (beta1, beta2, step_size, bc2_sqrt, wd_factor, eps), updates in wide_updates.items():
+            p_datas, exp_avgs, exp_avg_sqs, grads = (list(tensors) for tensors in zip(*updates, strict=True))
+            torch._foreach_mul_(exp_avgs, beta1)
+            torch._foreach_add_(exp_avgs, grads, alpha=1.0 - beta1)
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1.0 - beta2)
+            if wd_factor != 1.0:
+                torch._foreach_mul_(p_datas, wd_factor)
+            denom = torch._foreach_add(torch._foreach_div(torch._foreach_sqrt(exp_avg_sqs), bc2_sqrt), eps)
+            torch._foreach_addcdiv_(p_datas, exp_avgs, denom, value=-step_size)
 
         for launch in pending.values():
             if launch:
