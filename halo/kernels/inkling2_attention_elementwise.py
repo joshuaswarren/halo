@@ -10,9 +10,9 @@ _CLIP_ROWS = 16
 _GATE_BLOCK = 1024
 
 
-# The row and element counts change with every micro-batch; specialized, each divisibility class would compile its own
-# binary mid-run.
-@triton.jit(do_not_specialize=["n_rows"])
+# The row and element counts change with every micro-batch and the head count with the layer; specialized, each class
+# (1, a multiple of 16, neither) would compile its own binary mid-run.
+@triton.jit(do_not_specialize=["n_rows", "heads"])
 def _l2_clip_fwd_kernel(
     x_ptr, scale_ptr, tau_ptr, out_ptr, n_rows, heads, threshold,
     D: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_TAU: tl.constexpr, ROWS: tl.constexpr,
@@ -35,7 +35,7 @@ def _l2_clip_fwd_kernel(
     tl.store(out_ptr + offsets, y.to(out_ty), mask=row_ok[:, None])
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "heads"])
 def _l2_clip_bwd_kernel(
     x_ptr, scale_ptr, tau_ptr, grad_ptr, dx_ptr, dscale_ptr, n_rows, heads, threshold,
     D: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_TAU: tl.constexpr, SCALE_GRAD: tl.constexpr, ROWS: tl.constexpr,
