@@ -17,7 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.inkling2_attention_elementwise import l2_clip, sigmoid_gate
 from halo.kernels.message_gate import message_gate_input, message_gate_mix
-from halo.kernels.short_convolution import short_convolution
+from halo.kernels.short_convolution import DYNAMIC_HEAD_DIM, short_convolution
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -289,7 +289,9 @@ def _short_convolution_forward(upstream):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if cache is None and self.conv1d.bias is None and hidden_states.is_cuda:
             positions = self.document_positions[0] if taps else None
-            return short_convolution(hidden_states, self.conv1d.weight.squeeze(1), positions, conv_mask)
+            return short_convolution(
+                hidden_states, _static_taps(self.conv1d.weight), positions, conv_mask, scale=_static_scale(self)
+            )
         if not taps:
             return upstream(
                 self,
@@ -315,13 +317,39 @@ def _short_convolution_forward(upstream):
     return forward
 
 
+def _static_taps(conv_weight: torch.Tensor) -> torch.Tensor:
+    """``[hidden, K]`` with the token ``lag`` back at column ``lag``, from ``F.conv1d``'s ``[hidden, 1, K]``, whose
+    last column weighs the current token."""
+    return conv_weight.squeeze(1).flip(-1)
+
+
+def _static_scale(convolution) -> float:
+    return 1.0 / math.sqrt(convolution.conv_kernel_size + 1)
+
+
+def _dynamic_scale(convolution) -> float:
+    return 1.0 / math.sqrt(2 * convolution.conv_kernel_size + 1)
+
+
+def _fuses_dynamic(convolution) -> bool:
+    return convolution.static_weight.shape[1] == convolution.num_heads * DYNAMIC_HEAD_DIM
+
+
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """On CUDA without a cache, over 128-wide heads, the fused kernel with the taps stopped at each document start;
+    elsewhere, on a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the
+    previous document, and on a row holding one document the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is None and hidden_states.is_cuda and _fuses_dynamic(self):
+            batch_size, seq_len, _ = hidden_states.shape
+            dynamic = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, self.conv_kernel_size)
+            positions = self.document_positions[0] if taps else None
+            return short_convolution(
+                hidden_states, self.static_weight.T, positions, conv_mask, dynamic=dynamic, scale=_dynamic_scale(self)
+            )
         if not taps:
             return upstream(
                 self,
@@ -524,29 +552,51 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def warm_short_convolution(model: nn.Module) -> None:
-    """Compile the fused short convolution's kernels at load for each width, tap count and trainability of the model's
-    convolutions, over run-dtype states, with and without document positions and a padding mask."""
-    convolutions = [
-        module
-        for module in model.modules()
-        if isinstance(
-            module, (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
-        )
-    ]
-    if not convolutions or convolutions[0].conv1d.weight.device.type != "cuda":
-        return
-    device = convolutions[0].conv1d.weight.device
+    """Compile the fused short convolutions' kernels at load for each width, tap count and trainability of the model's
+    static and dynamic convolutions, over run-dtype states, with and without document positions and a padding mask,
+    passing the taps in the layouts the forwards pass."""
+    static_types = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
+    dynamic_types = (
+        inkling2_modeling.Inkling2DynamicShortConvolution,
+        inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+    )
+    calls = set()
+    for conv in model.modules():
+        if isinstance(conv, static_types):
+            weight = conv.conv1d.weight
+            calls.add(
+                (weight.device, conv.conv1d.in_channels, conv.conv_kernel_size, weight.dtype, weight.requires_grad, 0)
+            )
+        elif isinstance(conv, dynamic_types) and _fuses_dynamic(conv):
+            weight = conv.static_weight
+            calls.add(
+                (
+                    weight.device,
+                    weight.shape[1],
+                    conv.conv_kernel_size,
+                    weight.dtype,
+                    weight.requires_grad,
+                    conv.num_heads,
+                )
+            )
     run_dtype = model.get_input_embeddings().weight.dtype
-    signatures = {
-        (conv.conv1d.in_channels, conv.conv_kernel_size, conv.conv1d.weight.dtype, conv.conv1d.weight.requires_grad)
-        for conv in convolutions
-    }
-    for width, kernel_size, weight_dtype, trains in signatures:
-        weight = torch.zeros(width, kernel_size, device=device, dtype=weight_dtype, requires_grad=trains)
-        for positions in (None, torch.arange(3, device=device)):
-            for mask in (None, torch.ones(1, 3, device=device)):
-                hidden = torch.zeros(1, 3, width, device=device, dtype=run_dtype, requires_grad=True)
-                short_convolution(hidden, weight, positions, mask).float().sum().backward()
+    for device, width, kernel_size, weight_dtype, trains, heads in calls:
+        if device.type != "cuda":
+            continue
+        for dynamic_trains in (True, False) if heads else (None,):
+            for positions in (None, torch.arange(3, device=device)):
+                for mask in (None, torch.ones(1, 3, device=device)):
+                    hidden = torch.zeros(1, 3, width, device=device, dtype=run_dtype, requires_grad=True)
+                    shape = (kernel_size, width) if heads else (width, 1, kernel_size)
+                    weight = torch.zeros(shape, device=device, dtype=weight_dtype, requires_grad=trains)
+                    taps = weight.T if heads else _static_taps(weight)
+                    dynamic = None
+                    if heads:
+                        dynamic = torch.zeros(1, 3, heads, kernel_size, device=device, dtype=run_dtype)
+                        dynamic.requires_grad_(dynamic_trains)
+                    short_convolution(
+                        hidden, taps, positions, mask, dynamic=dynamic, scale=1.0
+                    ).float().sum().backward()
 
 
 def apply_inkling2_patches() -> None:
