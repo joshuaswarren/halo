@@ -21,7 +21,7 @@ from halo.kernels.grouped_mm_triton import grouped_mm_rows, grouped_mm_weight_gr
 findings = []
 generator = torch.Generator().manual_seed(0)
 # (counts per group, K, N): empty groups first, middle and last; groups spanning several row tiles; widths off the
-# 64- and 256-wide column tiles.
+# 64- and 128-wide column tiles.
 cases = [
     ((0, 5, 70, 0, 1, 33, 0), 72, 136),
     ((3, 1, 2), 8, 16),
