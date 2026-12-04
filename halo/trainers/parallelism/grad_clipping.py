@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -45,12 +46,25 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
+def _dtype_device_groups(shards: list[torch.Tensor]) -> list[list[torch.Tensor]]:
+    """One list per ``(dtype, device)``: ``_foreach`` ops take the per-tensor slow route on a mixed list, turning a
+    batched pass into hundreds of launches (gpt-oss-ep2 profiled 520/step from a bf16+fp32 shard mix)."""
+    groups: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = defaultdict(list)
+    for shard in shards:
+        groups[(shard.dtype, shard.device)].append(shard)
+    return list(groups.values())
+
+
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
+    norms = [
+        norm
+        for group in _dtype_device_groups(shards)
+        for norm in torch._foreach_norm(group, dtype=torch.float32)
+    ]
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
 
@@ -65,8 +79,8 @@ def scale_shards_to_max_norm_(
 ) -> None:
     """Scale unconditionally, so no path pays a host sync to decide whether to clip; ``max_norm`` is taken as given for
     the same reason."""
-    if shards:
-        torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
+    for group in _dtype_device_groups(shards):
+        torch._foreach_mul_(group, clip_coefficient(max_norm, total_norm))
 
 
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
