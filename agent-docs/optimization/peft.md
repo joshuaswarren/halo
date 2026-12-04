@@ -308,6 +308,32 @@ the native expert adapters trainable again (`apply_expert_lora_trainability`) an
 an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
 (`apply_cp_adapter_trainability`).
 
+## Dense adapter forward
+
+`build_peft_model` replaces PEFT's LoRA `Linear.forward` (`halo/models/peft_lora_linear.py`). For one active vanilla
+adapter over a frozen `nn.Linear` base on CUDA, it runs the layer as one autograd function.
+`base.addmm_(h, B.T, alpha=scaling)` adds the scaled adapter output to the base in the GEMM epilogue, and the
+backward's `lora_dx.addmm_(grad, W)` adds the base's input gradient to the adapter's. PEFT spends a scaling multiply
+and an add over every `[tokens, out]` output, both again in backward, and an add of the two input gradients.
+
+- **Dtypes.** The base must be at the states' dtype. The adapters may be too, or they may be PEFT's default fp32
+  under autocast at that dtype (the trainers' bf16 mixed precision). Then the adapter matmuls run in the states'
+  dtype as autocast runs them, and the adapter gradients come back in fp32 as autocast's cast backward returns them.
+- **Dropout** calls `native_dropout`, the op PEFT's `nn.Dropout` reaches on CUDA, and a non-reentrant checkpoint's
+  recompute draws the same mask. With adapters at the states' dtype the masks are PEFT's own. With upcast adapters
+  the dropout runs on the bf16 states where PEFT drops an fp32 copy: the same values once rounded, the same
+  distribution, not the same draws. LoRA B starts at zero, so the first step's loss does not depend on them.
+- **Fallback.** DoRA and other variants, several active adapters, a trainable or non-`Linear` base (QLoRA's 4-bit
+  layers), adapter biases, `fan_in_fan_out`, CPU states, DTensor weights and any other autocast dtype keep PEFT's
+  forward.
+
+One gate projection at Muse Glimmer's shape, as `muse-glimmer-30b-sft-lora-1gpu` runs it (6656 to 19968, r64,
+TRL's 0.05 dropout, a bf16 base with fp32 adapters under bf16 autocast), takes 11.90 ms forward and backward at 8,192
+tokens against PEFT's 14.99 on one RTX PRO 6000 (HF job `6b127efeeac0109646adc534`). That job's GPU test holds the
+output and every gradient to PEFT's with dropout, under a non-reentrant checkpoint, and with upcast adapters under
+bf16 autocast. The epilogues run in place (`addmm_`) on buffers the function owns: out-of-place `addmm` first copies
+its whole C operand.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.
