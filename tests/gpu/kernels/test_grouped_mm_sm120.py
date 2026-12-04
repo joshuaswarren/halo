@@ -67,12 +67,49 @@ def test_matches_an_fp32_matmul_per_group_without_a_host_sync():
     print("  forward, input grad and weight grad match fp32 per group, no host sync PASS")
 
 
+# 236 rows per group on average, past GROUPED_MM_SMALL_TILE_DIM, so the rows kernel takes its 256-column tile; 520
+# columns end inside a third one.
+WIDE_COUNTS, WIDE_N = (0, 600, 129, 0, 450), 520
+
+
+def test_the_wide_tile_matches_an_fp32_matmul_per_group_without_a_host_sync():
+    """Frozen weights, as Inkling-2-Mini's LoRA row: the forward and the input gradient, with no weight gradient (torch's
+    loop past the small tile, which reads the offsets back)."""
+    generator = torch.Generator(device=DEV).manual_seed(1)
+    x = torch.randn(sum(WIDE_COUNTS), K, device=DEV, generator=generator).bfloat16().requires_grad_(True)
+    w = (torch.randn(len(WIDE_COUNTS), K, WIDE_N, device=DEV, generator=generator) * 0.05).bfloat16()
+    seed = torch.randn(sum(WIDE_COUNTS), WIDE_N, device=DEV, generator=generator).bfloat16()
+    offs = torch.tensor(WIDE_COUNTS, device=DEV).cumsum(0).to(torch.int32)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out = grouped_mm(x, w, offs=offs)
+        out.backward(seed)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    ends = offs.tolist()
+    spans = list(zip([0, *ends[:-1]], ends, strict=True))
+    xf, wf, sf = x.detach().float(), w.float(), seed.float()
+    errors = {
+        "forward": _bound(out, torch.cat([xf[s:e] @ wf[g] for g, (s, e) in enumerate(spans)])),
+        "input grad": _bound(x.grad, torch.cat([sf[s:e] @ wf[g].t() for g, (s, e) in enumerate(spans)])),
+    }
+    log(f"  wide tile, max error over max magnitude: {errors}")
+    assert all(err < 2**-7 for err in errors.values()), f"wide tile differs from fp32 beyond bf16 rounding: {errors}"
+    print("  wide tile: forward and input grad match fp32 per group, no host sync PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="grouped_mm_sm120", partial_state=False)
 def run(ctx) -> dict:
     log(f"Compute capability 12.x grouped GEMM on {torch.cuda.get_device_name()}")
     checks: dict[str, bool] = {}
     record_check(
         checks, "matches_fp32_per_group_without_host_sync", test_matches_an_fp32_matmul_per_group_without_a_host_sync
+    )
+    record_check(
+        checks,
+        "wide_tile_matches_fp32_per_group_without_host_sync",
+        test_the_wide_tile_matches_an_fp32_matmul_per_group_without_a_host_sync,
     )
     return {"checks": checks}
 
