@@ -14,12 +14,9 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-<<<<<<< HEAD
 from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.message_gate import message_gate_input, message_gate_mix
-=======
 from halo.kernels.short_convolution import short_convolution
->>>>>>> origin/opt-inkling-short-conv
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -432,16 +429,11 @@ def warm_short_convolution(model: nn.Module) -> None:
 
 
 def apply_inkling2_patches() -> None:
-<<<<<<< HEAD
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's and message gate's
-    load-time warm-ups."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused residual's, message gate's and short
+    convolution's load-time warm-ups."""
     register_kernel_warmup(warm_block_attention_residual)
     register_kernel_warmup(warm_message_gate)
-=======
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the fused short convolution's load-time
-    warm-up."""
     register_kernel_warmup(warm_short_convolution)
->>>>>>> origin/opt-inkling-short-conv
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
