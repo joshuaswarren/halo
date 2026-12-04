@@ -8,10 +8,15 @@ import torch
 import triton
 import triton.language as tl
 
-# Inkling-2-Small's final residual reads its eight finished blocks and the partial one; four queries is the message
-# residual's count. Fixed, so each kernel compiles once per dtype pair.
-_BLOCK_J, _BLOCK_Q = 16, 4
-_BLOCK_H = 128
+# Swept on an RTX PRO 6000 at Inkling-2-Mini's width and 8k positions (HF job 6b121026eac0109646acf3c8): a 512-wide
+# hidden tile on two warps, and eight state rows, which Mini's at most five states fit. Inkling-2-Small's final residual
+# reads eight finished blocks and the partial one, which take the 16-row tile. Four queries is the message residual's.
+_BLOCK_JS, _BLOCK_Q = (8, 16), 4
+_BLOCK_H, _WARPS = 512, 2
+
+
+def _state_tile(n_blocks: int) -> int:
+    return next(tile for tile in _BLOCK_JS if n_blocks + 1 <= tile)
 
 
 @triton.jit
@@ -30,7 +35,8 @@ def _load_states(blocks_ptr, partial_ptr, p, js, hs, n_blocks, stride_bp, stride
     return blocks + partial
 
 
-@triton.jit
+# Specialized, a count of 0, 1 or a multiple of 16 would compile its own binary mid-run.
+@triton.jit(do_not_specialize=["n_blocks", "n_queries"])
 def _block_residual_fwd_kernel(
     blocks_ptr, partial_ptr, query_ptr, out_ptr, rstd_ptr, weight_ptr,
     n_blocks, n_queries, eps, scale,
@@ -71,7 +77,7 @@ def _block_residual_fwd_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_blocks", "n_queries"])
 def _block_residual_bwd_kernel(
     blocks_ptr, partial_ptr, query_ptr, grad_ptr, rstd_ptr, weight_ptr, dblocks_ptr, dpartial_ptr, dlogit_ptr,
     n_blocks, n_queries, scale,
@@ -147,17 +153,18 @@ class _BlockAttentionResidual(torch.autograd.Function):
     def forward(ctx, block_states, partial, queries, eps):
         lead, hidden = partial.shape[:-1], partial.shape[-1]
         n_blocks, n_queries = block_states.shape[-2], queries.shape[0]
-        if n_blocks + 1 > _BLOCK_J or n_queries > _BLOCK_Q:
+        if n_blocks + 1 > _BLOCK_JS[-1] or n_queries > _BLOCK_Q:
             raise ValueError(
-                f"the fused block attention residual takes up to {_BLOCK_J - 1} blocks and {_BLOCK_Q} queries, "
+                f"the fused block attention residual takes up to {_BLOCK_JS[-1] - 1} blocks and {_BLOCK_Q} queries, "
                 f"not {n_blocks} and {n_queries}"
             )
+        block_j = _state_tile(n_blocks)
         positions = partial.numel() // hidden
         blocks2d, partial2d = _rows(block_states, positions, 2), _rows(partial, positions, 1)
         queries2d = queries.contiguous()
         out = torch.empty((positions, n_queries, hidden), device=partial.device, dtype=torch.float32)
-        rstd = torch.empty((positions, _BLOCK_J), device=partial.device, dtype=torch.float32)
-        weights = torch.empty((positions, _BLOCK_J, _BLOCK_Q), device=partial.device, dtype=torch.float32)
+        rstd = torch.empty((positions, block_j), device=partial.device, dtype=torch.float32)
+        weights = torch.empty((positions, block_j, _BLOCK_Q), device=partial.device, dtype=torch.float32)
         scale = hidden**-0.5
         if positions:
             _block_residual_fwd_kernel[(positions,)](
@@ -165,7 +172,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 n_blocks, n_queries, eps, scale,
                 blocks2d.stride(0), blocks2d.stride(1), partial2d.stride(0), queries2d.stride(0),
                 out.stride(0), out.stride(1),
-                HIDDEN=hidden, BLOCK_J=_BLOCK_J, BLOCK_Q=_BLOCK_Q, BLOCK_H=_BLOCK_H,
+                HIDDEN=hidden, BLOCK_J=block_j, BLOCK_Q=_BLOCK_Q, BLOCK_H=_BLOCK_H, num_warps=_WARPS,
             )  # fmt: skip
         ctx.save_for_backward(blocks2d, partial2d, queries2d, rstd, weights)
         ctx.shapes = (block_states.shape, partial.shape, queries.dtype)
@@ -181,14 +188,15 @@ class _BlockAttentionResidual(torch.autograd.Function):
         grad2d = grad_out.contiguous().view(positions, n_queries, hidden)
         dblocks = torch.empty_like(blocks2d, memory_format=torch.contiguous_format)
         dpartial = torch.empty_like(partial2d, memory_format=torch.contiguous_format)
-        dlogits = torch.empty((positions, _BLOCK_J, _BLOCK_Q), device=grad_out.device, dtype=torch.float32)
+        block_j = rstd.shape[1]
+        dlogits = torch.empty((positions, block_j, _BLOCK_Q), device=grad_out.device, dtype=torch.float32)
         if positions:
             _block_residual_bwd_kernel[(positions,)](
                 blocks2d, partial2d, queries2d, grad2d, rstd, weights, dblocks, dpartial, dlogits,
                 n_blocks, n_queries, ctx.scale,
                 blocks2d.stride(0), blocks2d.stride(1), partial2d.stride(0), queries2d.stride(0),
                 grad2d.stride(0), grad2d.stride(1), dblocks.stride(0), dblocks.stride(1), dpartial.stride(0),
-                HIDDEN=hidden, BLOCK_J=_BLOCK_J, BLOCK_Q=_BLOCK_Q, BLOCK_H=_BLOCK_H,
+                HIDDEN=hidden, BLOCK_J=block_j, BLOCK_Q=_BLOCK_Q, BLOCK_H=_BLOCK_H, num_warps=_WARPS,
             )  # fmt: skip
         dqueries = None
         if ctx.needs_input_grad[2]:
