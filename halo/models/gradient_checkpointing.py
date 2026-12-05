@@ -132,18 +132,33 @@ def _adaptive_skip_free_bytes() -> int:
         return 20 << 30
 
 
-def _adaptive_checkpoint(inner: Callable, min_free_bytes: int) -> Callable:
-    """Outermost wrap on a checkpoint function: a call arriving while the device still holds ``min_free_bytes`` runs
-    the function directly — the layer's activations stay on the graph, no recompute ever runs for it. Under the line
-    the checkpoint applies, so skipped layers are committed but the remaining stack keeps the memory profile the run
-    asked for. ``HALO_CKPT_SKIP_FREE_GIB`` sets the line; a huge value disables skipping."""
+def _adaptive_skip_max_elems() -> int:
+    """Largest layer-input the skip engages on, in elements. The win is removing recompute where a step is launch
+    bound, which is where activations are small; a call whose hidden states exceed the line keeps its checkpoint, so a
+    long sequence never retains the multi-GiB set that OOMs the point the full checkpoint fit (16k on the headline
+    row) and never grows the 90 GiB peaks the skip bought nothing at. ``HALO_CKPT_SKIP_MAX_ELEMS`` sets the line."""
+    try:
+        return int(os.environ.get("HALO_CKPT_SKIP_MAX_ELEMS", "6000000"))
+    except ValueError:
+        return 6_000_000
+
+
+def _adaptive_checkpoint(inner: Callable, min_free_bytes: int, max_elems: int) -> Callable:
+    """Outermost wrap on a checkpoint function: a call arriving while the device still holds ``min_free_bytes`` and
+    the layer's input is under ``max_elems`` runs the function directly — the layer's activations stay on the graph,
+    no recompute ever runs for it. Under either line the checkpoint applies, so skipped layers are committed but the
+    remaining stack keeps the memory profile the run asked for. ``HALO_CKPT_SKIP_FREE_GIB`` and
+    ``HALO_CKPT_SKIP_MAX_ELEMS`` set the lines; a huge free-VRAM value disables skipping."""
     if getattr(inner, "_adaptive_ckpt", False):
         return inner
 
     @functools.wraps(inner)
     def adaptive(function: Callable, *args, **kwargs):
+        hidden = args[0] if args else None
         if (
             torch.is_grad_enabled()
+            and isinstance(hidden, torch.Tensor)
+            and hidden.numel() <= max_elems
             and torch.cuda.is_available()
             and torch.cuda.mem_get_info()[0] > min_free_bytes
         ):
@@ -158,12 +173,13 @@ def install_recompute_scopes(model) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
     min_free = _adaptive_skip_free_bytes()
+    max_elems = _adaptive_skip_max_elems()
     installed = 0
     for module in model.modules():
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = _adaptive_checkpoint(scoped_checkpoint_func(inner), min_free)
+        module._gradient_checkpointing_func = _adaptive_checkpoint(scoped_checkpoint_func(inner), min_free, max_elems)
         installed += 1
     return installed
 
@@ -231,7 +247,8 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
     _rescope_on_reenable(model)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers}, "
-        f"adaptive checkpoint skip while >{_adaptive_skip_free_bytes() / (1 << 30):.0f} GiB free)"
+        f"adaptive checkpoint skip while >{_adaptive_skip_free_bytes() / (1 << 30):.0f} GiB free and layer input "
+        f"<={_adaptive_skip_max_elems() / 1e6:.1f}M elements)"
     )
 
 
