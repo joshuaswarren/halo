@@ -38,20 +38,22 @@ two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
 
 Tokens per second per GPU on reference row inkling2-mini-sft-lora-1gpu, 25 steps after one discarded
 warm-up launch, 3 interleaved repeats per side, seed 42, on one RTX 6000 PRO. Geometric mean over the 7
-points both sides fit: 1,425.9 to 4,093.8, a gain of 2.8711 (+187.1%), every measured point outside noise
+points both sides fit: 1,423.5 to 4,110.0, a gain of 2.8872 (+188.7%), every measured point outside noise
 and every check (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passing on
 every repeat.
 
-- seq 1k, batch 1: 775.0 → 2,534.9; seq 1k, batch 8: 1,582.6 → 5,031.6
-- seq 2k, batch 1: 1,361.5 → 3,244.6; seq 2k, batch 5: 1,596.9 → 4,825.0
-- seq 4k, batch 1: 1,631.3 → 4,359.7; seq 4k, batch 2: 1,666.9 → 4,764.9
-- seq 8k, batch 1: 1,652.7 → 4,646.2
-- seq 16k, batch 1 and seq 32k, batch 1: fit on neither side
+- seq 1k, batch 1: 758.7 → 2,523.7; seq 1k, batch 8: 1,585.0 → 5,036.7
+- seq 2k, batch 1: 1,371.0 → 3,339.4; seq 2k, batch 5: 1,598.8 → 4,828.8
+- seq 4k, batch 1: 1,631.6 → 4,370.8; seq 4k, batch 2: 1,666.9 → 4,763.3
+- seq 8k, batch 1: 1,652.2 → 4,642.1
+- seq 16k, batch 1: does not fit on the base; the head runs it at 4,393.3 tok/s/GPU, 73.5 GiB
+- seq 32k, batch 1: fits on neither side
 
-Peak allocated memory rises by design on the small points — the adaptive checkpoint skip retains
-activations instead of recomputing them (65.3 vs 53.6 GiB at seq 1k batch 1, where the gain is +227%);
-at seq 16k that retention tips the head over the card, where the full-checkpoint head fit at 4,391.8
-tok/s/GPU. The manifest's ``conditions`` and ``points`` fields
+Peak allocated memory rises by design on the smallest points — the adaptive checkpoint skip retains
+activations instead of recomputing them where both a 20 GiB free floor and a per-layer input-size gate
+allow it (65.3 vs 53.6 GiB at seq 1k batch 1, where the gain is +233%); larger points keep full
+checkpointing and use less memory than the base (61.4 vs 84.2 GiB at seq 8k batch 1). The manifest's
+``conditions`` and ``points`` fields
 carry the same numbers with the per-point memory, timing, and gradient-norm detail; the measured result
 JSON sits at ``competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json``.
 

@@ -31,7 +31,7 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Inkling-2-Mini SFT step time: fused forward kernels plus launch-count cuts, 2.87x geomean"
+title: "Inkling-2-Mini SFT step time: fused forward kernels plus launch-count cuts, 2.89x geomean"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Fused forward kernels and host-side launch reductions stacked on the competition base. On Inkling-2-Mini the softcapped SwiGLU, message gate, block attention residual, short convolutions, attention L2 clips and output gate run as fused CUDA kernels; the head scores through Liger's fused linear cross-entropy; attention runs either FlexAttention on a 128x128 cc12.x tile with head-major relative logits or a fused banded relative-bias kernel; frozen expert banks dequantize once per recompute and prefetch beside the dispatch; a memory-gated gate skips per-layer activation checkpointing while free VRAM stays above 20 GiB, removing the recompute pass at small batch. Cross-row: multi-tensor fused AdamW on sm_90/sm_120, a _foreach fp32-param pass and dtype-grouped _foreach grad clipping, one stacked fp64 Liger-CE readback instead of three .item() syncs, a _foreach expert-grad divide, batched gpt_oss aux-loss, one grouped GEMM for GptOss's gate+up, two-chunk EP dispatch/combine overlap, ~1 GiB batched weight-push all-gathers, fused PEFT LoRA epilogues on every dense LoRA row, fused Muse Glimmer norms and GLU, chunked preference log-prob scoring, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline."
@@ -72,65 +72,62 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 1425.9
-  value: 4093.8
+  baseline: 1423.5
+  value: 4110.0
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.8711 (+187.11%):
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.8872 (+188.72%):
     the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
-    seq 16k, batch 1 does not fit on the base and head; seq 16k, largest batch that fits (1) does not fit on the base and
-    head; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base
-    and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak
-    allocated GiB, base/head: seq 1k, batch 1 53.6/65.3; seq 1k, largest batch that fits (8) 84.2/86.6; seq 2k, batch 1 58.0/74.7;
-    seq 2k, largest batch that fits (5) 92.9/90.5; seq 4k, batch 1 66.7/78.4; seq 4k, largest batch that fits (2) 84.2/86.6;
-    seq 8k, batch 1 84.2/86.6; seq 8k, largest batch that fits (1) 84.2/86.6; seq 16k, batch 1 -/-; seq 16k, largest batch
-    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end
-    of step 1, base/head: seq 1k, batch 1 46.2/40.5; seq 1k, largest batch that fits (8) 50.6/41.9; seq 2k, batch 1 47.1/41.1;
-    seq 2k, largest batch that fits (5) 52.0/42.3; seq 4k, batch 1 47.9/41.6; seq 4k, largest batch that fits (2) 49.5/41.2;
-    seq 8k, batch 1 49.4/41.1; seq 8k, largest batch that fits (1) 49.4/41.1; seq 16k, batch 1 -/-; seq 16k, largest batch
-    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start
-    of the measured window, base/head: seq 1k, batch 1 51.5/42.2; seq 1k, largest batch that fits (8) 71.4/48.7; seq 2k, batch
-    1 53.1/43.6; seq 2k, largest batch that fits (5) 78.1/50.8; seq 4k, batch 1 58.2/45.4; seq 4k, largest batch that fits
-    (2) 69.2/48.1; seq 8k, batch 1 69.3/48.1; seq 8k, largest batch that fits (1) 69.3/48.1; seq 16k, batch 1 -/-; seq 16k,
-    largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm,
-    the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq
-    1k, largest batch that fits (8) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that
-    fits (5) 0.4 (0.4 to 0.4)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (2) 0.2 (0.2 to 0.2)/0.2;
-    seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (-
-    to -)/-; seq 16k, largest batch that fits (1) - (- to -)/-; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that
-    fits (1) - (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
-    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k,
-    batch 1 240/240, as the first base repeat; seq 1k, largest batch that fits (8) 240/240, as the first base repeat; seq
-    2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch that fits (5) 240/240, as the first base repeat;
-    seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch that fits (2) 240/240, as the first base repeat;
-    seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch that fits (1) 240/240, as the first base repeat.'
+    seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
+    1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 53.6/65.3; seq 1k, largest batch that fits (8) 84.2/61.4; seq 2k, batch 1 58.0/74.7; seq 2k, largest batch
+    that fits (5) 92.9/64.4; seq 4k, batch 1 66.7/55.3; seq 4k, largest batch that fits (2) 84.2/61.4; seq 8k, batch 1 84.2/61.4;
+    seq 8k, largest batch that fits (1) 84.2/61.4; seq 16k, batch 1 -/73.5; seq 16k, largest batch that fits (1) -/73.5; seq
+    32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head:
+    seq 1k, batch 1 45.8/40.0; seq 1k, largest batch that fits (8) 49.6/40.8; seq 2k, batch 1 45.6/39.8; seq 2k, largest batch
+    that fits (5) 50.8/41.7; seq 4k, batch 1 46.6/40.2; seq 4k, largest batch that fits (2) 49.2/41.2; seq 8k, batch 1 49.6/41.1;
+    seq 8k, largest batch that fits (1) 49.6/41.1; seq 16k, batch 1 -/42.9; seq 16k, largest batch that fits (1) -/42.9; seq
+    32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window,
+    base/head: seq 1k, batch 1 51.2/41.6; seq 1k, largest batch that fits (8) 70.3/47.3; seq 2k, batch 1 51.6/42.3; seq 2k,
+    largest batch that fits (5) 76.8/50.2; seq 4k, batch 1 56.8/44.0; seq 4k, largest batch that fits (2) 68.9/48.1; seq 8k,
+    batch 1 69.6/48.2; seq 8k, largest batch that fits (1) 69.6/48.2; seq 16k, batch 1 -/57.8; seq 16k, largest batch that
+    fits (1) -/57.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median
+    and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch
+    that fits (8) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (5) 0.4 (0.4
+    to 0.4)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch
+    1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (- to -)/0.2; seq
+    16k, largest batch that fits (1) - (- to -)/0.2; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) -
+    (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held
+    a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240,
+    as the first base repeat; seq 1k, largest batch that fits (8) 240/240, as the first base repeat; seq 2k, batch 1 240/240,
+    as the first base repeat; seq 2k, largest batch that fits (5) 240/240, as the first base repeat; seq 4k, batch 1 240/240,
+    as the first base repeat; seq 4k, largest batch that fits (2) 240/240, as the first base repeat; seq 8k, batch 1 240/240,
+    as the first base repeat; seq 8k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 775.0
-    value: 2534.9
+    baseline: 758.7
+    value: 2523.7
   - label: seq 1k, largest batch that fits (8)
-    baseline: 1582.6
-    value: 5031.6
+    baseline: 1585.0
+    value: 5036.7
   - label: seq 2k, batch 1
-    baseline: 1361.5
-    value: 3244.6
+    baseline: 1371.0
+    value: 3339.4
   - label: seq 2k, largest batch that fits (5)
-    baseline: 1596.9
-    value: 4825.0
+    baseline: 1598.8
+    value: 4828.8
   - label: seq 4k, batch 1
-    baseline: 1631.3
-    value: 4359.7
+    baseline: 1631.6
+    value: 4370.8
   - label: seq 4k, largest batch that fits (2)
     baseline: 1666.9
-    value: 4764.9
+    value: 4763.3
   - label: seq 8k, batch 1
-    baseline: 1652.7
-    value: 4646.2
+    baseline: 1652.2
+    value: 4642.1
   - label: seq 8k, largest batch that fits (1)
-    baseline: 1652.7
-    value: 4646.2
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+    baseline: 1652.2
+    value: 4642.1
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
   # A reference row gives it (README, "Measuring an optimization").
@@ -204,7 +201,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Devin", model: "devin/swe-2-high"}]
-notes: "The result block above is the headline row's canonical-points sweep at head a0d1bae1, the commit this file rides on. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
+notes: "The result block above is the headline row's canonical-points sweep at head a40b29bd, the commit this file rides on. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
 limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions are model-specific; other models keep only the cross-row changes (optimizer, clipping, CE readback, LoRA, CPU data-prep), whose gain varies by row. Peak-memory cuts (about 23 GiB at seq 1k batch 8) come from the fused head CE and bank reuse; seq 16k and 32k fit on neither side under the memory-gated checkpoint skip (the head fit 16k at 4,391.8 tok/s/GPU before it)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
