@@ -38,19 +38,20 @@ two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
 
 Tokens per second per GPU on reference row inkling2-mini-sft-lora-1gpu, 25 steps after one discarded
 warm-up launch, 3 interleaved repeats per side, seed 42, on one RTX 6000 PRO. Geometric mean over the 7
-points both sides fit: 1,425.0 to 3,870.7, a gain of 2.7162 (+171.6%), every measured point outside noise
+points both sides fit: 1,425.9 to 4,093.8, a gain of 2.8711 (+187.1%), every measured point outside noise
 and every check (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passing on
 every repeat.
 
-- seq 1k, batch 1: 765.7 → 1,679.9; seq 1k, batch 8: 1,584.7 → 5,032.8
-- seq 2k, batch 1: 1,370.7 → 3,310.2; seq 2k, batch 5: 1,598.5 → 4,825.7
-- seq 4k, batch 1: 1,630.4 → 4,363.0; seq 4k, batch 2: 1,666.3 → 4,759.5
-- seq 8k, batch 1: 1,652.3 → 4,642.2
-- seq 16k, batch 1: does not fit on the base; the head runs it at 4,391.8
-- seq 32k, batch 1: fits on neither side
+- seq 1k, batch 1: 775.0 → 2,534.9; seq 1k, batch 8: 1,582.6 → 5,031.6
+- seq 2k, batch 1: 1,361.5 → 3,244.6; seq 2k, batch 5: 1,596.9 → 4,825.0
+- seq 4k, batch 1: 1,631.3 → 4,359.7; seq 4k, batch 2: 1,666.9 → 4,764.9
+- seq 8k, batch 1: 1,652.7 → 4,646.2
+- seq 16k, batch 1 and seq 32k, batch 1: fit on neither side
 
-Peak allocated memory falls on every shared point (84.2 to 61.4 GiB at seq 1k batch 8); the head's
-16k fit is the memory win, not a rate comparison. The manifest's ``conditions`` and ``points`` fields
+Peak allocated memory rises by design on the small points — the adaptive checkpoint skip retains
+activations instead of recomputing them (65.3 vs 53.6 GiB at seq 1k batch 1, where the gain is +227%);
+at seq 16k that retention tips the head over the card, where the full-checkpoint head fit at 4,391.8
+tok/s/GPU. The manifest's ``conditions`` and ``points`` fields
 carry the same numbers with the per-point memory, timing, and gradient-norm detail; the measured result
 JSON sits at ``competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json``.
 
