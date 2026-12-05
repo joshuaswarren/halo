@@ -14,7 +14,9 @@ import triton.language as tl
 # of one row tile run together and read its rows from L2, where row tiles first read every row block from memory once
 # per column tile. (row tile, column tile, depth tile, stages), all on four warps.
 _ROW_TILE, _COL_TILE, _K_TILE, _STAGES = 64, 64, 64, 4
-_WIDE = (128, 128, 32, 4)
+# Stages 4 -> 3 measured 2-3% faster on both projections at 512 rows/expert, flat at the narrow tile (HF job
+# 6b139b90dccc34da945109ae, 21-config sweep on the same card and shapes).
+_WIDE = (128, 128, 32, 3)
 _WARPS = 4
 
 
