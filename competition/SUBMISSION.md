@@ -30,8 +30,9 @@ The cross-row work cuts the per-step launch count and the host syncs that stall 
 multi-tensor fused AdamW launch on sm_90 and sm_120, a ``_foreach`` pass for fp32 params, dtype-grouped
 ``_foreach`` grad clipping, one stacked fp64 readback for the Liger-CE mask statistics instead of three
 ``.item()`` syncs, a ``_foreach`` expert-grad divide, batched gpt_oss auxiliary-loss reductions, one
-grouped GEMM for GptOss's gate and up projections, fused PEFT LoRA forward and backward epilogues on every
-dense LoRA row, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline. EP rows get a
+grouped GEMM for GptOss's gate and up projections, grouped-GEMM wide-tile pipeline staging on the expert
+GEMMs, fused PEFT LoRA forward and backward epilogues on every dense LoRA row, offline-GRPO row packing,
+and a fused CPU tokenize+pack shard pipeline. EP rows get a
 two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
 
 ## Result
