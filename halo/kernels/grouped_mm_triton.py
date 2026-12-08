@@ -16,7 +16,7 @@ import triton.language as tl
 _ROW_TILE, _COL_TILE, _K_TILE, _STAGES = 64, 64, 64, 4
 # Stages 4 -> 3 measured 2-3% faster on both projections at 512 rows/expert, flat at the narrow tile (HF job
 # 6b139b90dccc34da945109ae, 21-config sweep on the same card and shapes).
-_WIDE = (128, 128, 32, 3)
+_WIDE = (128, 128, 32, 4)
 _WARPS = 4
 
 
