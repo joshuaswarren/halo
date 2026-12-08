@@ -127,7 +127,7 @@ def _adaptive_skip_free_bytes() -> int:
     """Free VRAM under which a checkpointed layer keeps its checkpoint. Above the line the call runs uncheckpointed —
     its activations stay allocated through backward — so the held set grows only while the device can afford it."""
     try:
-        return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "20")) * (1 << 30))
+        return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "12")) * (1 << 30))
     except ValueError:
         return 20 << 30
 
@@ -138,7 +138,7 @@ def _adaptive_skip_max_elems() -> int:
     long sequence never retains the multi-GiB set that OOMs the point the full checkpoint fit (16k on the headline
     row) and never grows the 90 GiB peaks the skip bought nothing at. ``HALO_CKPT_SKIP_MAX_ELEMS`` sets the line."""
     try:
-        return int(os.environ.get("HALO_CKPT_SKIP_MAX_ELEMS", "6000000"))
+        return int(os.environ.get("HALO_CKPT_SKIP_MAX_ELEMS", "10000000"))
     except ValueError:
         return 6_000_000
 
