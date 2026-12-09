@@ -14,7 +14,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
 from halo.kernels.block_attention_residual import block_attention_residual
+from halo.kernels.fused_glu import GluCombine, resolve_softcapped_glu_mul
+from halo.kernels.lowp.glu_fp8 import glu_fp8_packed
+from halo.kernels.lowp.scaled_mm import scaled_mm_linear, scaled_mm_linear_prequant
 from halo.kernels.inkling2_attention_elementwise import l2_clip, sigmoid_gate
 from halo.kernels.message_gate import message_gate_input, message_gate_mix
 from halo.kernels.short_convolution import DYNAMIC_HEAD_DIM, short_convolution
@@ -201,6 +205,41 @@ def _relative_position_bias_forward(upstream):
         return relative_states.transpose(1, 2) @ self.proj
 
     return forward
+
+
+def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """``Inkling2[Loop]Experts.forward``: under ``HALO_EXPERT_FP8`` on CUDA and a softcapped-SwiGLU the fused
+    combine computes, each routed expert's gate-up and down GEMMs run rowwise fp8 ``scaled_mm`` and the packed GLU
+    emits the down GEMM's quantized input. Upstream's bf16 path elsewhere."""
+    combine = (
+        resolve_softcapped_glu_mul(self.act_fn)
+        if hidden_states.is_cuda and env_flag("HALO_EXPERT_FP8", True)
+        else None
+    )
+    fp8 = isinstance(combine, GluCombine)
+    # accumulate the top-k expert outputs in fp32, as in the original
+    final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
+    with torch.no_grad():
+        expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+        expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+    for expert_idx in expert_hit:
+        expert_idx = expert_idx[0]
+        if expert_idx == self.num_experts:
+            continue
+        top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+        current_state = hidden_states[token_idx]
+        if fp8:
+            gate_up = scaled_mm_linear(current_state, self.gate_up_proj[expert_idx])
+            out, out_fp8, out_scale = glu_fp8_packed(gate_up, combine)
+            current_hidden_states = scaled_mm_linear_prequant(out, out_fp8, out_scale, self.down_proj[expert_idx])
+        else:
+            current_hidden_states = self._apply_gate(F.linear(current_state, self.gate_up_proj[expert_idx]))
+            current_hidden_states = F.linear(current_hidden_states, self.down_proj[expert_idx])
+        current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+        final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
+    return final_hidden_states.to(hidden_states.dtype)
 
 
 def _decoder_layer_forward(upstream):
@@ -550,6 +589,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    experts = cls("Experts")
+    verify_upstream_parameters(
+        experts.forward, ("self", "hidden_states", "top_k_index", "top_k_weights"), "_experts_forward"
+    )
+    patch_layer_forward(experts, _experts_forward)
 
 
 def warm_short_convolution(model: nn.Module) -> None:

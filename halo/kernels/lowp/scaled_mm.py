@@ -80,3 +80,40 @@ def scaled_mm_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor |
     w_fp8, w_scale = _cached_weight_fp8(weight)
     out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
     return out + bias if bias is not None else out
+
+
+class _ScaledMMPrequant(Function):
+    """``x`` arrives already quantized by its producer (the fp8 GLU epilogue): forward runs ``torch._scaled_mm`` on
+    the emitted pair; backward keeps the straight-through recipe on the bf16 copy."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, x_fp8: torch.Tensor, x_scale: torch.Tensor, weight: torch.Tensor,
+                bias: torch.Tensor | None):
+        w_fp8, w_scale = _cached_weight_fp8(weight)
+        out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
+        ctx.save_for_backward(x, weight)
+        return out + bias if bias is not None else out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        grad_x = grad_out @ weight.to(grad_out.dtype)
+        grad_w = grad_out.reshape(-1, grad_out.shape[-1]).t() @ x.reshape(-1, x.shape[-1])
+        grad_b = grad_out.reshape(-1, grad_out.shape[-1]).sum(0) if ctx.needs_input_grad[4] else None
+        return grad_x.to(x.dtype), None, None, grad_w.reshape(weight.shape).to(weight.dtype), grad_b
+
+
+def scaled_mm_linear_prequant(
+    x: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``scaled_mm_linear`` when ``x``'s producer already emitted ``(x_fp8, x_scale)``; ``x`` is the bf16 copy the
+    straight-through backward needs."""
+    if x.requires_grad or weight.requires_grad:
+        return _ScaledMMPrequant.apply(x, x_fp8, x_scale, weight, bias)
+    w_fp8, w_scale = _cached_weight_fp8(weight)
+    out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
+    return out + bias if bias is not None else out
