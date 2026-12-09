@@ -26,21 +26,6 @@ _BLOCK_W = 1024
 _WARPS = 8
 
 
-@triton.jit
-def _glu_act(gate, up, alpha, limit, ACTIVATION: tl.constexpr, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr):
-    """The forward activation terms of ``_glu_fwd_kernel``."""
-    if ACTIVATION == 0:
-        return gate * tl.sigmoid(gate) * up
-    if ACTIVATION == 1:
-        activated, _ = _gelu_tanh_terms(gate)
-        return activated * up
-    if ACTIVATION == 3:
-        capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
-        return capped_gate * s * capped_up
-    activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-    return activated * up_g
-
-
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
@@ -71,7 +56,17 @@ def _glu_fp8_fwd_kernel(
         mask = cols < width
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-        act = _glu_act(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        if ACTIVATION == 0:
+            act = gate * tl.sigmoid(gate) * up
+        elif ACTIVATION == 1:
+            activated, _ = _gelu_tanh_terms(gate)
+            act = activated * up
+        elif ACTIVATION == 3:
+            capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
+            act = capped_gate * s * capped_up
+        else:
+            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            act = activated * up_g
         rounded = act.to(out_ptr.dtype.element_ty)
         amax = tl.maximum(amax, tl.max(tl.abs(rounded.to(tl.float32)), 0))
     amax = tl.maximum(amax, 1e-12)
@@ -82,7 +77,17 @@ def _glu_fp8_fwd_kernel(
         mask = cols < width
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-        act = _glu_act(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        if ACTIVATION == 0:
+            act = gate * tl.sigmoid(gate) * up
+        elif ACTIVATION == 1:
+            activated, _ = _gelu_tanh_terms(gate)
+            act = activated * up
+        elif ACTIVATION == 3:
+            capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
+            act = capped_gate * s * capped_up
+        else:
+            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+            act = activated * up_g
         rounded = act.to(out_ptr.dtype.element_ty)
         tl.store(out_ptr + row * width + cols, rounded, mask=mask)
         tl.store(fp8_ptr + row * width + cols, (rounded.to(tl.float32) / scale).to(fp8_ptr.dtype.element_ty), mask=mask)
