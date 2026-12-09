@@ -10,7 +10,23 @@ from __future__ import annotations
 import torch
 from torch.autograd import Function
 
+from halo.kernels.lowp.quantization import WeightVersionCache
+
 E4M3_MAX = 448.0
+
+# A frozen MLP weight quantizes once per process; the fingerprint (the parameter's ``_version``) re-quantizes on
+# the update a QAT step makes.
+_WEIGHT_CACHE = WeightVersionCache()
+
+
+def _cached_weight_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    fingerprint = ("scaled_mm_rowwise", weight.dtype, weight.shape, weight._version)
+    hit = _WEIGHT_CACHE.get(weight, fingerprint)
+    if hit is not None:
+        return hit
+    entry = _colwise_fp8(weight)
+    _WEIGHT_CACHE.put(weight, fingerprint, entry)
+    return entry
 
 
 def _rowwise_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -29,7 +45,7 @@ class _ScaledMMLinear(Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None):
         x_fp8, x_scale = _rowwise_fp8(x)
-        w_fp8, w_scale = _colwise_fp8(weight)
+        w_fp8, w_scale = _cached_weight_fp8(weight)
         out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
         ctx.save_for_backward(x, weight)
         return out + bias if bias is not None else out
@@ -48,6 +64,6 @@ def scaled_mm_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor |
     if x.requires_grad or weight.requires_grad:
         return _ScaledMMLinear.apply(x, weight, bias)
     x_fp8, x_scale = _rowwise_fp8(x)
-    w_fp8, w_scale = _colwise_fp8(weight)
+    w_fp8, w_scale = _cached_weight_fp8(weight)
     out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
     return out + bias if bias is not None else out
