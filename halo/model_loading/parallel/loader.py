@@ -15,6 +15,7 @@ from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIG
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.kernels.lowp.dense_fp8 import apply_dense_fp8
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.liger.dispatch import apply_liger_kernel
 from halo.model_loading.model_preparation import (
@@ -459,5 +460,7 @@ def load_distributed_model(
         apply_lowp_compute(
             model, parallelism_config.lowp, expert_weight_cacheable=not parallelism_config.experts_fsdp_managed
         )
+    else:
+        apply_dense_fp8(model)
     warm_attention_kernels(model, dtype=dtype)
     return model, tokenizer
