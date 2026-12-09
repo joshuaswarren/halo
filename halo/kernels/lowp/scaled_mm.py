@@ -36,6 +36,19 @@ def _rowwise_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return (t.float() / scale).to(torch.float8_e4m3fn), scale
 
 
+def _quant_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The activation's per-call quant: one Triton launch where the kernel applies, else the same recipe in
+    eager ops. ``quant_fp8_triton.rowwise_fp8`` computes the identical amax/scale/cast, so the paths agree
+    bit-for-bit."""
+    try:
+        from halo.kernels.lowp import quant_fp8_triton
+    except ImportError:
+        return _rowwise_fp8(x)
+    if quant_fp8_triton.supports_rowwise_fp8(x):
+        return quant_fp8_triton.rowwise_fp8(x)
+    return _rowwise_fp8(x)
+
+
 def _colwise_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a ``[N, K]`` weight per output channel (its ``dim=-1`` is K): ``(fp8 [N, K], scale [N, 1])``."""
     return _rowwise_fp8(t)
@@ -44,7 +57,7 @@ def _colwise_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 class _ScaledMMLinear(Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None):
-        x_fp8, x_scale = _rowwise_fp8(x)
+        x_fp8, x_scale = _quant_activation(x)
         w_fp8, w_scale = _cached_weight_fp8(weight)
         out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
         ctx.save_for_backward(x, weight)
@@ -63,7 +76,7 @@ def scaled_mm_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor |
     """FP8 compute with the bf16/fp32 master operands carried through autograd (straight-through)."""
     if x.requires_grad or weight.requires_grad:
         return _ScaledMMLinear.apply(x, weight, bias)
-    x_fp8, x_scale = _rowwise_fp8(x)
+    x_fp8, x_scale = _quant_activation(x)
     w_fp8, w_scale = _cached_weight_fp8(weight)
     out = torch._scaled_mm(x_fp8, w_fp8.t(), scale_a=x_scale, scale_b=w_scale, out_dtype=torch.bfloat16)
     return out + bias if bias is not None else out
