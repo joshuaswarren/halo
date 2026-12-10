@@ -247,8 +247,11 @@ def _grouped_text_forward(group: int):
 _GRAPHS_SAMPLE_RG = 0
 
 
-def _layer_graphs_enabled() -> bool:
-    return os.environ.get("HALO_LAYER_GRAPHS", "0") not in ("", "0")
+def _layer_graphs_mode() -> str | None:
+    value = os.environ.get("HALO_LAYER_GRAPHS", "0")
+    if value in ("", "0"):
+        return None
+    return "full" if value == "full" else "layers"
 
 
 def _layer_graphs_warmup() -> int:
@@ -287,9 +290,12 @@ class _GraphedLayerCall(torch.nn.Module):
 
 
 def install_layer_graphs(model) -> int:
-    """Wrap the loop text-model's forward so every (layer, pass) replays a captured CUDA graph after a
-    one-time recording+capture step. Returns 1 when installed, 0 when disabled or not the loop family."""
-    if not _layer_graphs_enabled():
+    """Wrap the loop text-model's forward so the model replays captured CUDA graphs after a one-time
+    recording+capture step. Returns 1 when installed, 0 when disabled or not the loop family.
+    ``HALO_LAYER_GRAPHS=full`` captures the whole forward as one graph pair; any other truthy value
+    captures one graph pair per (layer, pass)."""
+    mode = _layer_graphs_mode()
+    if mode is None:
         return 0
     text = _loop_text_model(model)
     if text is None:
@@ -302,10 +308,10 @@ def install_layer_graphs(model) -> int:
     if getattr(cls, "_layer_graphs_installed", False):
         return 1
     cls._graph_fallback_forward = cls.forward
-    cls.forward = _graphed_text_forward()
+    cls.forward = _full_graph_text_forward() if mode == "full" else _graphed_text_forward()
     cls._layer_graphs_installed = True
     # stdout, not logger: compare.py's child processes don't surface INFO logging.
-    print(f"[layergraphs] dual-graph layers installed on {cls.__name__}", flush=True)
+    print(f"[layergraphs] {mode} graph mode installed on {cls.__name__}", flush=True)
     return 1
 
 
@@ -580,3 +586,261 @@ def _restore_graph_fallback(text, state):
     cls = type(text)
     cls.forward = cls._graph_fallback_forward
     cls._layer_graphs_installed = False
+
+
+# Whole-forward graph (HALO_LAYER_GRAPHS=full): the loop's layer sequence is fixed for a given
+# row, so the entire text forward can be ONE captured graph pair instead of 48. Replay costs one
+# dispatch per step instead of ~48 staging+replay pairs — the win is biggest at the small points
+# where per-callable host overhead dominates. Memory is the same eager-equivalent profile.
+
+_FULL_ARG_NAMES = (
+    "inputs_embeds",
+    "full_mask",
+    "sw_mask",
+    "la_mask",
+    "fa_dist",
+    "sw_dist",
+    "position_ids",
+)
+
+
+class _WholeForwardCall(torch.nn.Module):
+    """The whole loop text forward as one callable. Holding the text model as a submodule puts every
+    parameter (LoRA, message gates, frozen banks) on the graph's input surface."""
+
+    def __init__(self, text, arg_names: list[str], baked: dict):
+        super().__init__()
+        self._text = text
+        self._arg_names = tuple(arg_names)
+        self._baked = baked
+
+    def forward(self, *args):
+        vals = dict(zip(self._arg_names, args))
+        return _raw_loop_body(self._text, vals, self._baked)
+
+
+def _raw_loop_body(text, vals: dict, baked: dict):
+    """The loop text forward below the mask/position prefix: every layer called raw (checkpoint
+    flags off under capture), block_states and messages inside, returning the final hidden states."""
+    pick = lambda name: vals.get(name, baked["vals"].get(name))
+    causal_mask_mapping = {
+        "full_attention": pick("full_mask"),
+        "sliding_attention": pick("sw_mask"),
+        "linear_attention": pick("la_mask"),
+    }
+    relative_distance_mapping = {
+        "full_attention": pick("fa_dist"),
+        "sliding_attention": pick("sw_dist"),
+    }
+    position_ids = pick("position_ids")
+    loop_start = text.config.loop_layer_index_start
+    loop_end = text.config.loop_layer_index_end
+    num_loop_layers = loop_end - loop_start
+    layers = list(text.layers)
+
+    def call(decoder_layer, hidden_states, block_states, messages, cache_offset):
+        kw = dict(
+            attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+            relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+            conv_mask=causal_mask_mapping["linear_attention"],
+            cache=None,
+            position_ids=position_ids,
+            **baked["kwargs"],
+        )
+        if cache_offset:
+            kw["cache_offset"] = cache_offset
+        new_hidden = decoder_layer.forward(
+            hidden_states, block_states, *(() if messages is None else (messages,)), **kw
+        )
+        if decoder_layer.is_block_boundary:
+            block_states = torch.cat(
+                [block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2
+            )
+        return new_hidden, block_states
+
+    def run_segment(segment, hidden_states, block_states, prev_block_states, prev_hidden_states, cache_offset):
+        for decoder_layer, loop_layer_idx in segment:
+            messages = (
+                None
+                if loop_layer_idx is None
+                else text.message_input(prev_block_states, prev_hidden_states, loop_layer_idx)
+            )
+            hidden_states, block_states = call(
+                decoder_layer, hidden_states, block_states, messages, cache_offset
+            )
+        return hidden_states, block_states
+
+    def seg(layers_slice, with_messages):
+        return [(l, i if with_messages else None) for i, l in enumerate(layers_slice)]
+
+    hidden_states = vals["inputs_embeds"]
+    block_states = hidden_states.new_zeros(*hidden_states.shape[:-1], 0, hidden_states.shape[-1])
+
+    hidden_states, block_states = run_segment(
+        seg(layers[:loop_start], False), hidden_states, block_states, None, None, 0
+    )
+    pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
+    num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+    hidden_states, block_states = run_segment(
+        seg(layers[loop_start:loop_end], False), hidden_states, block_states, None, None, 0
+    )
+    for loop_idx in range(1, text.config.loop_num_passes):
+        previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
+        previous_hidden_states = hidden_states
+        hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+        cache_offset = text.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+        hidden_states, block_states = run_segment(
+            seg(layers[loop_start:loop_end], True),
+            hidden_states,
+            block_states,
+            previous_block_states,
+            previous_hidden_states,
+            cache_offset,
+        )
+    hidden_states, block_states = run_segment(
+        seg(layers[loop_end:], False), hidden_states, block_states, None, None, 0
+    )
+    hidden_states = text.final_input(block_states, hidden_states)[0]
+    return text.norm(hidden_states).to(vals["inputs_embeds"].dtype)
+
+
+def _full_graph_text_forward():
+    from transformers.masking_utils import (
+        create_causal_mask,
+        create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
+    )
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MoeModelOutputWithPast:
+        state = self.__dict__.setdefault(
+            "_layer_graph_state", {"ready": False, "failed": False, "layers": None}
+        )
+        fallback = type(self)._graph_fallback_forward
+        if (
+            state["failed"]
+            or not self.training
+            or not torch.is_grad_enabled()
+            or cache is not None
+            or use_cache
+        ):
+            return fallback(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        if not isinstance(attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
+        else:
+            causal_mask_mapping = attention_mask
+        relative_distance_mapping = {
+            "full_attention": get_relative_distance(inputs_embeds, None, is_sliding=False),
+            "sliding_attention": get_relative_distance(inputs_embeds, None, is_sliding=True),
+        }
+        candidates = dict(
+            zip(
+                _FULL_ARG_NAMES,
+                (
+                    inputs_embeds,
+                    causal_mask_mapping["full_attention"],
+                    causal_mask_mapping["sliding_attention"],
+                    causal_mask_mapping["linear_attention"],
+                    relative_distance_mapping["full_attention"],
+                    relative_distance_mapping["sliding_attention"],
+                    position_ids,
+                ),
+            )
+        )
+        for name, val in kwargs.items():
+            if isinstance(val, torch.Tensor):
+                candidates[name] = val
+        if state["ready"]:
+            hidden_states = state["shim"](*[candidates[name] for name in state["arg_names"]])
+            return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+
+        # Step 1 records the outer args, then runs the stock checkpointed forward verbatim — the
+        # same semantics and memory as the unpatched model — and captures after it returns.
+        arg_names = [n for n, v in candidates.items() if isinstance(v, torch.Tensor)]
+        baked = {
+            "vals": {n: v for n, v in candidates.items() if not isinstance(v, torch.Tensor)},
+            "kwargs": {n: v for n, v in kwargs.items() if not isinstance(v, torch.Tensor)},
+        }
+        state["layers"] = list(self.layers)
+        state["arg_names"] = arg_names
+        state["samples"] = [
+            candidates[name].detach().clone().requires_grad_(candidates[name].requires_grad)
+            for name in arg_names
+        ]
+        out = fallback(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        try:
+            state["shim"] = _capture_whole_graph(self, state, arg_names, baked)
+            state["ready"] = True
+            print("[layergraphs] captured whole-forward graph", flush=True)
+        except Exception as exc:
+            state["failed"] = True
+            _restore_graph_fallback(self, state)
+            print(
+                f"[layergraphs] whole-forward capture failed, restored stock forward: "
+                f"{type(exc).__name__}: {exc}\n" + traceback.format_exc(),
+                flush=True,
+            )
+        return out
+
+    return forward
+
+
+def _capture_whole_graph(text, state, arg_names, baked):
+    """One ``make_graphed_callables`` pair for the whole forward. The layers' checkpoint wrappers go
+    off for warmup+capture (nested reentrant checkpoints cannot replay) and stay off on success —
+    replay never calls them; a failure restores them in ``_restore_graph_fallback``."""
+    for decoder_layer in state["layers"]:
+        decoder_layer.gradient_checkpointing = False
+    shim = _WholeForwardCall(text, arg_names, baked)
+    graphed = torch.cuda.make_graphed_callables(
+        (shim,),
+        (tuple(state["samples"]),),
+        num_warmup_iters=_layer_graphs_warmup(),
+        allow_unused_input=True,
+    )
+    return graphed[0]
