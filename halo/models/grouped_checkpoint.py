@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import os
+import traceback
 from typing import Unpack
 
 import torch
@@ -513,7 +514,8 @@ def _graphed_text_forward():
                 state["failed"] = True
                 _restore_graph_fallback(self, state)
                 print(
-                    f"[layergraphs] capture failed, restored stock forward: {type(exc).__name__}: {exc}",
+                    f"[layergraphs] capture failed, restored stock forward: {type(exc).__name__}: {exc}\n"
+                    + traceback.format_exc(),
                     flush=True,
                 )
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
@@ -534,8 +536,18 @@ def _capture_layer_graphs(state):
         for key in order
         for layer, names, baked in (state["specs"][key],)
     )
+    # Sample args must be detached clones: make_graphed_callables calls func(*args) directly on them in
+    # warmup and capture, and the recorded tensors carry grad_fn edges into the live step-1 graph. An
+    # autograd.grad over a shared ancestor frees checkpoint ctx slots the step-1 backward still needs.
     sample_args = tuple(
-        tuple(state["samples"][key][name] for name in state["specs"][key][1]) for key in order
+        tuple(
+            state["samples"][key][name]
+            .detach()
+            .clone()
+            .requires_grad_(state["samples"][key][name].requires_grad)
+            for name in state["specs"][key][1]
+        )
+        for key in order
     )
     graphed = torch.cuda.make_graphed_callables(
         callables,
