@@ -1,7 +1,7 @@
 # Inkling-2-Mini SFT step-time optimization
 
 This branch trains `thinkingmachines/Inkling-2-Mini` (the `inkling2-mini-sft-lora-1gpu` reference row) faster on
-one Blackwell GPU. Measured with the row's own harness against the base commit: **2.997x geomean over the seven
+one Blackwell GPU. Measured with the row's own harness against the base commit: **3.013x geomean over the seven
 canonical points on an RTX 6000 PRO** (see `competition/SUBMISSION.md` for the manifest), all checks green on
 every point.
 
