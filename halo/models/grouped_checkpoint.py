@@ -251,7 +251,7 @@ def _layer_graphs_mode() -> str | None:
     value = os.environ.get("HALO_LAYER_GRAPHS", "0")
     if value in ("", "0"):
         return None
-    return "full" if value == "full" else "layers"
+    return value if value in ("full", "full2") else "layers"
 
 
 def _layer_graphs_warmup() -> int:
@@ -308,7 +308,9 @@ def install_layer_graphs(model) -> int:
     if getattr(cls, "_layer_graphs_installed", False):
         return 1
     cls._graph_fallback_forward = cls.forward
-    cls.forward = _full_graph_text_forward() if mode == "full" else _graphed_text_forward()
+    cls.forward = (
+        _full_graph_text_forward(mode) if mode in ("full", "full2") else _graphed_text_forward()
+    )
     cls._layer_graphs_installed = True
     # stdout, not logger: compare.py's child processes don't surface INFO logging.
     print(f"[layergraphs] {mode} graph mode installed on {cls.__name__}", flush=True)
@@ -605,23 +607,30 @@ _FULL_ARG_NAMES = (
 
 
 class _WholeForwardCall(torch.nn.Module):
-    """The whole loop text forward as one callable. Holding the text model as a submodule puts every
-    parameter (LoRA, message gates, frozen banks) on the graph's input surface."""
+    """The loop text forward as one callable (``part=None``) or one half of the two-callable split:
+    ``part="loop"`` runs through the last loop pass; ``part="b"`` runs the post-loop layers and
+    takes ``hidden_states``/``block_states`` as its first args. Holding the text model as a
+    submodule puts every parameter (LoRA, message gates, frozen banks) on the input surface."""
 
-    def __init__(self, text, arg_names: list[str], baked: dict):
+    def __init__(self, text, arg_names: list[str], baked: dict, part: str | None = None):
         super().__init__()
         self._text = text
         self._arg_names = tuple(arg_names)
         self._baked = baked
+        self._part = part
 
     def forward(self, *args):
         vals = dict(zip(self._arg_names, args))
-        return _raw_loop_body(self._text, vals, self._baked)
+        if self._part == "b":
+            hidden_states = vals.pop("hidden_states")
+            block_states = vals.pop("block_states")
+            return _raw_post_loop(self._text, hidden_states, block_states, vals, self._baked)
+        return _raw_loop_body(self._text, vals, self._baked, upto=self._part)
 
 
-def _raw_loop_body(text, vals: dict, baked: dict):
-    """The loop text forward below the mask/position prefix: every layer called raw (checkpoint
-    flags off under capture), block_states and messages inside, returning the final hidden states."""
+def _loop_ctx(text, vals: dict, baked: dict):
+    """Shared machinery for the loop-text body: mask/distance picks plus the per-layer call
+    and segment runner, so the body can run whole or split into capture callables."""
     pick = lambda name: vals.get(name, baked["vals"].get(name))
     causal_mask_mapping = {
         "full_attention": pick("full_mask"),
@@ -633,9 +642,6 @@ def _raw_loop_body(text, vals: dict, baked: dict):
         "sliding_attention": pick("sw_dist"),
     }
     position_ids = pick("position_ids")
-    loop_start = text.config.loop_layer_index_start
-    loop_end = text.config.loop_layer_index_end
-    num_loop_layers = loop_end - loop_start
     layers = list(text.layers)
 
     def call(decoder_layer, hidden_states, block_states, messages, cache_offset):
@@ -673,6 +679,19 @@ def _raw_loop_body(text, vals: dict, baked: dict):
     def seg(layers_slice, with_messages):
         return [(l, i if with_messages else None) for i, l in enumerate(layers_slice)]
 
+    return layers, seg, run_segment
+
+
+def _raw_loop_body(text, vals: dict, baked: dict, upto: str | None = None):
+    """The loop text forward below the mask/position prefix: every layer called raw (checkpoint
+    flags off under capture), block_states and messages inside, returning the final hidden states.
+    ``upto="loop"`` stops after the last loop pass (post-loop layers excluded) so the body can
+    split into two capture callables there."""
+    layers, seg, run_segment = _loop_ctx(text, vals, baked)
+    loop_start = text.config.loop_layer_index_start
+    loop_end = text.config.loop_layer_index_end
+    num_loop_layers = loop_end - loop_start
+
     hidden_states = vals["inputs_embeds"]
     block_states = hidden_states.new_zeros(*hidden_states.shape[:-1], 0, hidden_states.shape[-1])
 
@@ -697,10 +716,21 @@ def _raw_loop_body(text, vals: dict, baked: dict):
             previous_hidden_states,
             cache_offset,
         )
+    if upto == "loop":
+        return hidden_states, block_states
     hidden_states, block_states = run_segment(
         seg(layers[loop_end:], False), hidden_states, block_states, None, None, 0
     )
     return hidden_states, block_states
+
+
+def _raw_post_loop(text, hidden_states, block_states, vals: dict, baked: dict):
+    """The post-loop layers only — the second half of the two-callable whole-forward split."""
+    layers, seg, run_segment = _loop_ctx(text, vals, baked)
+    loop_end = text.config.loop_layer_index_end
+    return run_segment(
+        seg(layers[loop_end:], False), hidden_states, block_states, None, None, 0
+    )
 
 
 def _raw_loop_tail(text, hidden_states, block_states, dtype):
@@ -711,7 +741,7 @@ def _raw_loop_tail(text, hidden_states, block_states, dtype):
     return text.norm(hidden_states).to(dtype)
 
 
-def _full_graph_text_forward():
+def _full_graph_text_forward(mode: str = "full"):
     from transformers.masking_utils import (
         create_causal_mask,
         create_recurrent_attention_mask,
@@ -794,14 +824,22 @@ def _full_graph_text_forward():
             if isinstance(val, torch.Tensor):
                 candidates[name] = val
         if state["ready"]:
-            hidden_states, block_states = state["shim"](
+            hidden_states, block_states = state["shim_a"](
                 *[candidates[name] for name in state["arg_names"]]
             )
+            if state["mode"] == "full2":
+                hidden_states, block_states = state["shim_b"](
+                    hidden_states,
+                    block_states,
+                    *[candidates[name] for name in state["arg_names"]],
+                )
             hidden_states = _raw_loop_tail(self, hidden_states, block_states, inputs_embeds.dtype)
             return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
         # Step 1 records the outer args, then runs the stock checkpointed forward verbatim — the
-        # same semantics and memory as the unpatched model — and captures after it returns.
+        # same semantics and memory as the unpatched model — and captures after it returns. In
+        # full2 mode the raw body itself runs (checkpointed) so the A|B boundary tensors are
+        # recorded as callable-B sample args; it is the same computation as the stock forward.
         arg_names = [n for n, v in candidates.items() if isinstance(v, torch.Tensor)]
         baked = {
             "vals": {n: v for n, v in candidates.items() if not isinstance(v, torch.Tensor)},
@@ -809,24 +847,45 @@ def _full_graph_text_forward():
         }
         state["layers"] = list(self.layers)
         state["arg_names"] = arg_names
+        state["mode"] = mode
         state["samples"] = [
             candidates[name].detach().clone().requires_grad_(candidates[name].requires_grad)
             for name in arg_names
         ]
-        out = fallback(
-            self,
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
-        )
+        if mode == "full2":
+            hidden_a, block_a = _raw_loop_body(self, candidates, baked, upto="loop")
+            hidden_states, block_states = _raw_post_loop(
+                self, hidden_a, block_a, candidates, baked
+            )
+            state["samples_b"] = [
+                hidden_a.detach().clone().requires_grad_(hidden_a.requires_grad),
+                block_a.detach().clone().requires_grad_(block_a.requires_grad),
+                *(
+                    s.detach().clone().requires_grad_(s.requires_grad)
+                    for s in state["samples"]
+                ),
+            ]
+            hidden_states = _raw_loop_tail(
+                self, hidden_states, block_states, inputs_embeds.dtype
+            )
+            out = MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+        else:
+            out = fallback(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
         try:
-            state["shim"] = _capture_whole_graph(self, state, arg_names, baked)
+            state["shim_a"], state["shim_b"] = _capture_whole_graphs(
+                self, state, arg_names, baked, mode
+            )
             state["ready"] = True
-            print("[layergraphs] captured whole-forward graph", flush=True)
+            print(f"[layergraphs] captured whole-forward graph(s), mode={mode}", flush=True)
         except Exception as exc:
             state["failed"] = True
             _restore_graph_fallback(self, state)
@@ -840,17 +899,45 @@ def _full_graph_text_forward():
     return forward
 
 
-def _capture_whole_graph(text, state, arg_names, baked):
-    """One ``make_graphed_callables`` pair for the whole forward. The layers' checkpoint wrappers go
-    off for warmup+capture (nested reentrant checkpoints cannot replay) and stay off on success —
-    replay never calls them; a failure restores them in ``_restore_graph_fallback``."""
+def _capture_whole_graphs(text, state, arg_names, baked, mode):
+    """One ``make_graphed_callables`` pair for the whole forward (``full``), or two pairs splitting
+    at the post-loop boundary (``full2``) — each half captured by its own call so the error names
+    which side holds the capture-illegal node. The layers' checkpoint wrappers go off for
+    warmup+capture (nested reentrant checkpoints cannot replay) and stay off on success — replay
+    never calls them; a failure restores them in ``_restore_graph_fallback``."""
     for decoder_layer in state["layers"]:
         decoder_layer.gradient_checkpointing = False
+    warmup = _layer_graphs_warmup()
+
+    if mode == "full2":
+        shim_a = _WholeForwardCall(text, arg_names, baked, part="loop")
+        try:
+            graphed_a = torch.cuda.make_graphed_callables(
+                (shim_a,),
+                (tuple(state["samples"]),),
+                num_warmup_iters=warmup,
+                allow_unused_input=True,
+            )[0]
+        except Exception as exc:
+            raise RuntimeError(f"loop-half: {type(exc).__name__}: {exc}") from exc
+        arg_names_b = ["hidden_states", "block_states", *arg_names]
+        shim_b = _WholeForwardCall(text, arg_names_b, baked, part="b")
+        try:
+            graphed_b = torch.cuda.make_graphed_callables(
+                (shim_b,),
+                (tuple(state["samples_b"]),),
+                num_warmup_iters=warmup,
+                allow_unused_input=True,
+            )[0]
+        except Exception as exc:
+            raise RuntimeError(f"post-half: {type(exc).__name__}: {exc}") from exc
+        return graphed_a, graphed_b
+
     shim = _WholeForwardCall(text, arg_names, baked)
     graphed = torch.cuda.make_graphed_callables(
         (shim,),
         (tuple(state["samples"]),),
-        num_warmup_iters=_layer_graphs_warmup(),
+        num_warmup_iters=warmup,
         allow_unused_input=True,
     )
-    return graphed[0]
+    return graphed[0], None
