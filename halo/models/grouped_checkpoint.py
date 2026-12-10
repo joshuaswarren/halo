@@ -833,14 +833,21 @@ def _full_graph_text_forward():
 def _capture_whole_graph(text, state, arg_names, baked):
     """One ``make_graphed_callables`` pair for the whole forward. The layers' checkpoint wrappers go
     off for warmup+capture (nested reentrant checkpoints cannot replay) and stay off on success —
-    replay never calls them; a failure restores them in ``_restore_graph_fallback``."""
+    replay never calls them; a failure restores them in ``_restore_graph_fallback``. The whole call
+    runs on a side stream: autograd nodes record their construction stream and the engine waits on
+    it during backward, so any node built on the default stream would poison the captured backward
+    (``legacy stream depend on a capturing blocking stream``)."""
     for decoder_layer in state["layers"]:
         decoder_layer.gradient_checkpointing = False
     shim = _WholeForwardCall(text, arg_names, baked)
-    graphed = torch.cuda.make_graphed_callables(
-        (shim,),
-        (tuple(state["samples"]),),
-        num_warmup_iters=_layer_graphs_warmup(),
-        allow_unused_input=True,
-    )
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        graphed = torch.cuda.make_graphed_callables(
+            (shim,),
+            (tuple(state["samples"]),),
+            num_warmup_iters=_layer_graphs_warmup(),
+            allow_unused_input=True,
+        )
+    torch.cuda.current_stream().wait_stream(side)
     return graphed[0]
