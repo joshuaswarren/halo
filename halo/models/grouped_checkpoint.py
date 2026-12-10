@@ -388,8 +388,16 @@ def _graphed_text_forward():
             state["specs"] = {}
             # The recording pass must stay checkpointed: on big-VRAM parts the adaptive skip would
             # otherwise run it eager and pin ~all of memory, leaving nothing for the capture pools.
-            state["prev_skip_gib"] = os.environ.get("HALO_CKPT_SKIP_FREE_GIB")
-            os.environ["HALO_CKPT_SKIP_FREE_GIB"] = "999999"
+            # The skip threshold is baked into the closure at install, so bypass the adaptive layer
+            # on each decoder layer via its functools.__wrapped__ (the scoped inner) instead of env.
+            state["ckpt_funcs"] = {
+                layer: fn
+                for layer in layers
+                if (fn := getattr(layer, "_gradient_checkpointing_func", None))
+                and getattr(fn, "__wrapped__", None)
+            }
+            for layer, fn in state["ckpt_funcs"].items():
+                layer._gradient_checkpointing_func = fn.__wrapped__
 
         def layer_kwargs(decoder_layer, cache_offset=0):
             kw = dict(
@@ -510,11 +518,8 @@ def _graphed_text_forward():
         hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
 
         if not ready:
-            prev_skip_gib = state.pop("prev_skip_gib", None)
-            if prev_skip_gib is None:
-                os.environ.pop("HALO_CKPT_SKIP_FREE_GIB", None)
-            else:
-                os.environ["HALO_CKPT_SKIP_FREE_GIB"] = prev_skip_gib
+            for layer, fn in state.pop("ckpt_funcs", {}).items():
+                layer._gradient_checkpointing_func = fn
             try:
                 state["shims"] = _capture_layer_graphs(state)
                 state["ready"] = True
