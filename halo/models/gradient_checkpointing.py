@@ -181,6 +181,12 @@ def install_recompute_scopes(model) -> int:
             continue
         module._gradient_checkpointing_func = _adaptive_checkpoint(scoped_checkpoint_func(inner), min_free, max_elems)
         installed += 1
+    if installed:
+        from halo.models.grouped_checkpoint import install_grouped_checkpoint
+
+        grouped = install_grouped_checkpoint(model)
+        if grouped:
+            logger.info(f"Grouped gradient checkpointing: {grouped} layers per checkpoint (HALO_CKPT_GROUP)")
     return installed
 
 
