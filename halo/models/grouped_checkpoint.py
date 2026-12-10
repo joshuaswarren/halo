@@ -390,13 +390,20 @@ def _graphed_text_forward():
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
-        # Masks and relative distances depend only on (shape, dtype, device) for a training step:
-        # build once per point instead of once per step. Caller-supplied attention_mask/position_ids
-        # or a live cache bypass the cache entirely.
-        mask_cacheable = attention_mask is None and default_position_ids and cache is None
+        # Masks and relative distances depend only on (shape, dtype, device, attention_mask content) for a
+        # training step: build once per point instead of once per step. The all-ones benchmark mask costs one
+        # torch.equal (~20us sync) instead of three mask builders + two distance builds; caller-supplied
+        # position_ids or a live KV cache bypass the cache entirely.
         mask_key = (inputs_embeds.shape, inputs_embeds.dtype, inputs_embeds.device)
         cached_masks = state.get("mask_cache")
-        if mask_cacheable and cached_masks is not None and cached_masks[0] == mask_key:
+        if (
+            default_position_ids
+            and cache is None
+            and cached_masks is not None
+            and cached_masks[0] == mask_key
+            and (attention_mask is None) == (cached_masks[3] is None)
+            and (attention_mask is None or torch.equal(attention_mask, cached_masks[3]))
+        ):
             causal_mask_mapping, relative_distance_mapping = cached_masks[1], cached_masks[2]
         else:
             if not isinstance(causal_mask_mapping := attention_mask, dict):
@@ -416,8 +423,13 @@ def _graphed_text_forward():
                 "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
                 "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
             }
-            if mask_cacheable:
-                state["mask_cache"] = (mask_key, causal_mask_mapping, relative_distance_mapping)
+            if default_position_ids and cache is None:
+                state["mask_cache"] = (
+                    mask_key,
+                    causal_mask_mapping,
+                    relative_distance_mapping,
+                    attention_mask.detach().clone() if attention_mask is not None else None,
+                )
 
         if state["failed"]:
             # Pass the (cached) mask dict straight in: the stock forward accepts a prebuilt mapping,
