@@ -343,7 +343,14 @@ class _FusedPackedGLU(torch.autograd.Function):
 
 
 def fused_glu_enabled() -> bool:
-    return _FUSED_GLU_ENABLED
+    if not _FUSED_GLU_ENABLED:
+        return False
+    # The sm100 (B200) compilation reorders the kernel's fp32 accumulation and drifts first-step loss outside the
+    # reference band (measured 1.2898 fused against 1.2759 eager at inkling2-mini 1024x1), so that bracket runs the
+    # eager combine until the codegen matches. Hosts without CUDA keep the pre-existing env-only behavior.
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
