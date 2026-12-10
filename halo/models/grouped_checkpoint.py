@@ -405,6 +405,7 @@ def _graphed_text_forward():
             and (attention_mask is None or torch.equal(attention_mask, cached_masks[3]))
         ):
             causal_mask_mapping, relative_distance_mapping = cached_masks[1], cached_masks[2]
+            position_ids = cached_masks[4]
         else:
             if not isinstance(causal_mask_mapping := attention_mask, dict):
                 mask_kwargs = {
@@ -429,6 +430,7 @@ def _graphed_text_forward():
                     causal_mask_mapping,
                     relative_distance_mapping,
                     attention_mask.detach().clone() if attention_mask is not None else None,
+                    position_ids,
                 )
 
         if state["failed"]:
@@ -444,6 +446,33 @@ def _graphed_text_forward():
                 use_cache=use_cache,
                 **kwargs,
             )
+
+        # Cached mask/distance/position tensors are the SAME objects every step for a fixed point, so the
+        # recorded layer callables bake them (the captured graph reads their fixed memory) instead of paying
+        # ~4 strided input copies per layer per step. Once graphs exist a rebuild would strand those baked
+        # objects, so content drift after capture is a hard error rather than a silent stale mask.
+        mask_stable = default_position_ids and cache is None
+        if (
+            state["ready"]
+            and state.get("stable_masks") is not None
+            and causal_mask_mapping is not state["stable_masks"]
+        ):
+            raise RuntimeError(
+                "[layergraphs] mask/position inputs drifted after capture: baked masks would be stale"
+            )
+        if mask_stable:
+            if not state["ready"]:
+                state["stable_masks"] = causal_mask_mapping
+            state["stable_kwarg_ids"] = {
+                id(causal_mask_mapping["full_attention"]),
+                id(causal_mask_mapping["sliding_attention"]),
+                id(causal_mask_mapping["linear_attention"]),
+                id(relative_distance_mapping["full_attention"]),
+                id(relative_distance_mapping["sliding_attention"]),
+                id(position_ids),
+            }
+        else:
+            state["stable_kwarg_ids"] = frozenset()
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
@@ -523,8 +552,9 @@ def _graphed_text_forward():
             base_vals = {"hidden_states": hidden_states, "block_states": block_states}
             if messages is not None:
                 base_vals["messages"] = messages
+            stable_ids = state["stable_kwarg_ids"]
             for name, val in [*base_vals.items(), *kw.items()]:
-                if isinstance(val, torch.Tensor):
+                if isinstance(val, torch.Tensor) and id(val) not in stable_ids:
                     tensor_names.append(name)
                     samples[name] = val
                 else:
