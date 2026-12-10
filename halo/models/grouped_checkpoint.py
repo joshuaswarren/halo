@@ -386,6 +386,10 @@ def _graphed_text_forward():
             state["order"] = []
             state["samples"] = {}
             state["specs"] = {}
+            # The recording pass must stay checkpointed: on big-VRAM parts the adaptive skip would
+            # otherwise run it eager and pin ~all of memory, leaving nothing for the capture pools.
+            state["prev_skip_gib"] = os.environ.get("HALO_CKPT_SKIP_FREE_GIB")
+            os.environ["HALO_CKPT_SKIP_FREE_GIB"] = "999999"
 
         def layer_kwargs(decoder_layer, cache_offset=0):
             kw = dict(
@@ -506,6 +510,11 @@ def _graphed_text_forward():
         hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
 
         if not ready:
+            prev_skip_gib = state.pop("prev_skip_gib", None)
+            if prev_skip_gib is None:
+                os.environ.pop("HALO_CKPT_SKIP_FREE_GIB", None)
+            else:
+                os.environ["HALO_CKPT_SKIP_FREE_GIB"] = prev_skip_gib
             try:
                 state["shims"] = _capture_layer_graphs(state)
                 state["ready"] = True
