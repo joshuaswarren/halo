@@ -219,3 +219,339 @@ def _grouped_text_forward(group: int):
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     return forward
+
+
+# ---------------------------------------------------------------------------
+# Dual-graph layers (HALO_LAYER_GRAPHS): replace per-layer checkpointing with
+# torch.cuda.make_graphed_callables per (layer, pass) sharing one memory pool.
+# ---------------------------------------------------------------------------
+#
+# The 4096x1/8192x1 points are launch-bound: ~17k kernel launches per step leave the GPU ~30% idle, and
+# grouped checkpointing proved those launches live inside the layers, not in the checkpoint machinery.
+# Each graphed (layer, loop-pass) replays that invocation's forward and backward as two captured CUDA
+# graphs — ~48 graph replays per step instead of ~17k launches — and the shared pool holds activations
+# the checkpoints used to save-and-recompute, so recompute work disappears entirely.
+#
+# Capture is lazy: the first training forward runs the stock per-layer-checkpointed path (same behavior
+# and memory as the unpatched model) while recording each invocation's real tensor args, so the sample
+# args handed to ``make_graphed_callables`` carry exactly the right requires_grad pattern. After that
+# forward returns, one ``make_graphed_callables`` call captures fwd 1..N then bwd N..1 in execution
+# order over a shared pool; step 2 onward replays. A capture failure restores the stock class forward
+# and the run continues checkpointed — the recording pass is semantics-identical, so nothing is lost.
+#
+# Correctness boundary: every tensor input (hidden states, block/messages, masks, position ids) is a
+# graph arg — the Graphed wrapper copies fresh values into the static surfaces each call, so batch
+# content may vary. Only non-tensor values (cache=None, cache_offset, scalar kwargs) are baked. The
+# shared-pool contract requires capture order == execution order; the recording pass guarantees it.
+
+_GRAPHS_SAMPLE_RG = 0
+
+
+def _layer_graphs_enabled() -> bool:
+    return os.environ.get("HALO_LAYER_GRAPHS", "0") not in ("", "0")
+
+
+def _layer_graphs_warmup() -> int:
+    try:
+        return int(os.environ.get("HALO_GRAPHS_WARMUP", "3"))
+    except ValueError:
+        return 3
+
+
+class _GraphedLayerCall(torch.nn.Module):
+    """One (layer, pass-role) invocation as a Module: ``make_graphed_callables`` appends a Module's
+    parameters to the graph's input surface, so attention LoRA and message gates still train through
+    the captured backward. A plain-function callable would leave every parameter grad-less."""
+
+    def __init__(self, layer, arg_names: list[str], baked_kwargs: dict):
+        super().__init__()
+        self.layer = layer
+        self.arg_names = arg_names
+        self.baked_kwargs = baked_kwargs
+
+    def forward(self, *args):
+        vals = dict(zip(self.arg_names, args))
+        hidden_states = vals.pop("hidden_states")
+        block_states = vals.pop("block_states")
+        messages = vals.pop("messages", None)
+        kw = dict(self.baked_kwargs)
+        kw.update(vals)
+        new_hidden = self.layer.forward(
+            hidden_states, block_states, *(() if messages is None else (messages,)), **kw
+        )
+        if self.layer.is_block_boundary:
+            block_states = torch.cat(
+                [block_states.to(new_hidden.device), hidden_states.unsqueeze(-2)], dim=-2
+            )
+        return new_hidden, block_states
+
+
+def install_layer_graphs(model) -> int:
+    """Wrap the loop text-model's forward so every (layer, pass) replays a captured CUDA graph after a
+    one-time recording+capture step. Returns 1 when installed, 0 when disabled or not the loop family."""
+    if not _layer_graphs_enabled():
+        return 0
+    text = _loop_text_model(model)
+    if text is None:
+        print(
+            f"[layergraphs] HALO_LAYER_GRAPHS set but no loop text model under {type(model).__name__}",
+            flush=True,
+        )
+        return 0
+    cls = type(text)
+    if getattr(cls, "_layer_graphs_installed", False):
+        return 1
+    cls._graph_fallback_forward = cls.forward
+    cls.forward = _graphed_text_forward()
+    cls._layer_graphs_installed = True
+    # stdout, not logger: compare.py's child processes don't surface INFO logging.
+    print(f"[layergraphs] dual-graph layers installed on {cls.__name__}", flush=True)
+    return 1
+
+
+def _graphed_text_forward():
+    from transformers.masking_utils import (
+        create_causal_mask,
+        create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
+    )
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+    from transformers.cache_utils import DynamicCache
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MoeModelOutputWithPast:
+        state = self.__dict__.setdefault(
+            "_layer_graph_state", {"ready": False, "failed": False, "layers": None}
+        )
+        if state["failed"] or not self.training or not torch.is_grad_enabled():
+            return type(self)._graph_fallback_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
+        relative_distance_mapping = {
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+        }
+
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+        num_loop_layers = loop_end - loop_start
+
+        if cache is not None and len(cache.layers) == self.config.num_hidden_layers:
+            loop_cache_layers = cache.layers[loop_start:loop_end]
+            cache.layers += [copy.deepcopy(layer) for layer in loop_cache_layers * (self.config.loop_num_passes - 1)]
+
+        layers = list(self.layers)
+        state["layers"] = layers
+        ready = state["ready"]
+        if not ready:
+            state["order"] = []
+            state["samples"] = {}
+            state["specs"] = {}
+
+        def layer_kwargs(decoder_layer, cache_offset=0):
+            kw = dict(
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=causal_mask_mapping["linear_attention"],
+                cache=cache,
+                position_ids=position_ids,
+                **kwargs,
+            )
+            if cache_offset:
+                kw["cache_offset"] = cache_offset
+            return kw
+
+        def call_layer(decoder_layer, key, hidden_states, block_states, messages, cache_offset):
+            kw = layer_kwargs(decoder_layer, cache_offset)
+            if ready:
+                names = state["specs"][key][1]
+                arg_vals = {"hidden_states": hidden_states, "block_states": block_states}
+                if messages is not None:
+                    arg_vals["messages"] = messages
+                arg_vals.update(kw)
+                samples = state["samples"][key]
+                args = []
+                for name in names:
+                    arg, sample = arg_vals[name], samples[name]
+                    if arg.shape != sample.shape:
+                        raise RuntimeError(
+                            f"[layergraphs] arg {name} shape drifted {tuple(sample.shape)} -> "
+                            f"{tuple(arg.shape)} at {key}: fixed-shape graphs cannot follow"
+                        )
+                    if arg.requires_grad != sample.requires_grad:
+                        if not sample.requires_grad:
+                            raise RuntimeError(
+                                f"[layergraphs] arg {name} requires_grad drifted at {key}"
+                            )
+                        arg = arg.detach().requires_grad_(True)
+                    args.append(arg)
+                return state["shims"][key](*args)
+
+            # Recording pass: run the stock per-layer-checkpointed call so step-1 memory and semantics are
+            # unchanged; record the real tensor args (their requires_grad pattern must match the graph's).
+            if not any(
+                isinstance(arg, torch.Tensor) and arg.requires_grad
+                for arg in (hidden_states, block_states, messages)
+            ):
+                hidden_states = hidden_states.detach().requires_grad_()
+            tensor_names, baked, samples = [], {}, {}
+            base_vals = {"hidden_states": hidden_states, "block_states": block_states}
+            if messages is not None:
+                base_vals["messages"] = messages
+            for name, val in [*base_vals.items(), *kw.items()]:
+                if isinstance(val, torch.Tensor):
+                    tensor_names.append(name)
+                    samples[name] = val
+                else:
+                    baked[name] = val
+            state["order"].append(key)
+            state["samples"][key] = samples
+            state["specs"][key] = (decoder_layer, tensor_names, baked)
+            new_hidden = decoder_layer.forward(
+                hidden_states, block_states, *(() if messages is None else (messages,)), **kw
+            )
+            if decoder_layer.is_block_boundary:
+                block_states = torch.cat(
+                    [block_states.to(hidden_states.device), hidden_states.unsqueeze(-2)], dim=-2
+                )
+            return new_hidden, block_states
+
+        def run_segment(segment, hidden_states, block_states, prev_block_states, prev_hidden_states, cache_offset):
+            for decoder_layer, key, loop_layer_idx in segment:
+                messages = (
+                    None
+                    if loop_layer_idx is None
+                    else self.message_input(prev_block_states, prev_hidden_states, loop_layer_idx)
+                )
+                hidden_states, block_states = call_layer(
+                    decoder_layer, key, hidden_states, block_states, messages, cache_offset
+                )
+            return hidden_states, block_states
+
+        def seg(layers_slice, role, with_messages):
+            return [(l, (role, i), i if with_messages else None) for i, l in enumerate(layers_slice)]
+
+        hidden_states = inputs_embeds
+        block_states = inputs_embeds.new_zeros(*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1])
+
+        hidden_states, block_states = run_segment(
+            seg(layers[:loop_start], "pre", False), hidden_states, block_states, None, None, 0
+        )
+
+        pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
+        num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+
+        hidden_states, block_states = run_segment(
+            seg(layers[loop_start:loop_end], "loop0", False), hidden_states, block_states, None, None, 0
+        )
+
+        for loop_idx in range(1, self.config.loop_num_passes):
+            previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
+            previous_hidden_states = hidden_states
+            hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+            cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+            hidden_states, block_states = run_segment(
+                seg(layers[loop_start:loop_end], f"loop{loop_idx}", True),
+                hidden_states,
+                block_states,
+                previous_block_states,
+                previous_hidden_states,
+                cache_offset,
+            )
+
+        hidden_states, block_states = run_segment(
+            seg(layers[loop_end:], "post", False), hidden_states, block_states, None, None, 0
+        )
+
+        hidden_states = self.final_input(block_states, hidden_states)[0]
+        hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+
+        if not ready:
+            try:
+                state["shims"] = _capture_layer_graphs(state)
+                state["ready"] = True
+                print(f"[layergraphs] captured {len(state['order'])} layer-pass graphs", flush=True)
+            except Exception as exc:
+                state["failed"] = True
+                _restore_graph_fallback(self, state)
+                print(
+                    f"[layergraphs] capture failed, restored stock forward: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
+
+    return forward
+
+
+def _capture_layer_graphs(state):
+    """Build one ``_GraphedLayerCall`` per recorded invocation and capture them all in execution order so
+    the shared pool's fwd-1..N / bwd-N..1 contract matches the live workload. The layers' own checkpoint
+    wrappers must be off before capture: ``torch.utils.checkpoint`` inside a capture nests RNG bookkeeping
+    the graph cannot replay."""
+    for decoder_layer in state["layers"]:
+        decoder_layer.gradient_checkpointing = False
+    order = state["order"]
+    callables = tuple(
+        _GraphedLayerCall(layer, names, baked)
+        for key in order
+        for layer, names, baked in (state["specs"][key],)
+    )
+    sample_args = tuple(
+        tuple(state["samples"][key][name] for name in state["specs"][key][1]) for key in order
+    )
+    graphed = torch.cuda.make_graphed_callables(
+        callables,
+        sample_args,
+        num_warmup_iters=_layer_graphs_warmup(),
+        allow_unused_input=True,
+    )
+    return dict(zip(order, graphed))
+
+
+def _restore_graph_fallback(text, state):
+    """Undo everything the graph path touched so the stock checkpointed forward works again."""
+    if state.get("layers"):
+        for decoder_layer in state["layers"]:
+            decoder_layer.gradient_checkpointing = True
+    cls = type(text)
+    cls.forward = cls._graph_fallback_forward
+    cls._layer_graphs_installed = False
