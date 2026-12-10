@@ -251,7 +251,7 @@ def _layer_graphs_mode() -> str | None:
     value = os.environ.get("HALO_LAYER_GRAPHS", "0")
     if value in ("", "0"):
         return None
-    return value if value in ("full", "full2") else "layers"
+    return value if value in ("full", "full2", "full3") else "layers"
 
 
 def _layer_graphs_warmup() -> int:
@@ -309,7 +309,9 @@ def install_layer_graphs(model) -> int:
         return 1
     cls._graph_fallback_forward = cls.forward
     cls.forward = (
-        _full_graph_text_forward(mode) if mode in ("full", "full2") else _graphed_text_forward()
+        _full_graph_text_forward(mode)
+        if mode in ("full", "full2", "full3")
+        else _graphed_text_forward()
     )
     cls._layer_graphs_installed = True
     # stdout, not logger: compare.py's child processes don't surface INFO logging.
@@ -625,6 +627,14 @@ class _WholeForwardCall(torch.nn.Module):
             hidden_states = vals.pop("hidden_states")
             block_states = vals.pop("block_states")
             return _raw_post_loop(self._text, hidden_states, block_states, vals, self._baked)
+        if self._part == "passes":
+            prev_hidden = vals.pop("prev_hidden_states")
+            prev_block = vals.pop("prev_block_states")
+            pre_hidden = vals.pop("pre_loop_hidden_states")
+            pre_block = vals.pop("pre_loop_block_states")
+            return _raw_loop_passes(
+                self._text, prev_hidden, prev_block, pre_hidden, pre_block, vals, self._baked
+            )
         return _raw_loop_body(self._text, vals, self._baked, upto=self._part)
 
 
@@ -703,6 +713,8 @@ def _raw_loop_body(text, vals: dict, baked: dict, upto: str | None = None):
     hidden_states, block_states = run_segment(
         seg(layers[loop_start:loop_end], False), hidden_states, block_states, None, None, 0
     )
+    if upto == "pass1":
+        return hidden_states, block_states, pre_loop_hidden_states, pre_loop_block_states
     for loop_idx in range(1, text.config.loop_num_passes):
         previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
         previous_hidden_states = hidden_states
@@ -718,6 +730,34 @@ def _raw_loop_body(text, vals: dict, baked: dict, upto: str | None = None):
         )
     if upto == "loop":
         return hidden_states, block_states
+    hidden_states, block_states = run_segment(
+        seg(layers[loop_end:], False), hidden_states, block_states, None, None, 0
+    )
+    return hidden_states, block_states
+
+
+def _raw_loop_passes(
+    text, hidden_states, block_states, pre_loop_hidden_states, pre_loop_block_states, vals, baked
+):
+    """Loop passes 2..N plus the post-loop layers — the second half of the three-way split."""
+    layers, seg, run_segment = _loop_ctx(text, vals, baked)
+    loop_start = text.config.loop_layer_index_start
+    loop_end = text.config.loop_layer_index_end
+    num_loop_layers = loop_end - loop_start
+    num_pre_loop_blocks = pre_loop_block_states.shape[-2]
+    for loop_idx in range(1, text.config.loop_num_passes):
+        previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
+        previous_hidden_states = hidden_states
+        hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+        cache_offset = text.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+        hidden_states, block_states = run_segment(
+            seg(layers[loop_start:loop_end], True),
+            hidden_states,
+            block_states,
+            previous_block_states,
+            previous_hidden_states,
+            cache_offset,
+        )
     hidden_states, block_states = run_segment(
         seg(layers[loop_end:], False), hidden_states, block_states, None, None, 0
     )
@@ -824,15 +864,12 @@ def _full_graph_text_forward(mode: str = "full"):
             if isinstance(val, torch.Tensor):
                 candidates[name] = val
         if state["ready"]:
-            hidden_states, block_states = state["shim_a"](
-                *[candidates[name] for name in state["arg_names"]]
-            )
-            if state["mode"] == "full2":
-                hidden_states, block_states = state["shim_b"](
-                    hidden_states,
-                    block_states,
-                    *[candidates[name] for name in state["arg_names"]],
-                )
+            args_a = [candidates[name] for name in state["arg_names"]]
+            outs = state["shim_a"](*args_a)
+            if state["mode"] in ("full2", "full3"):
+                hidden_states, block_states = state["shim_b"](*outs, *args_a)
+            else:
+                hidden_states, block_states = outs
             hidden_states = _raw_loop_tail(self, hidden_states, block_states, inputs_embeds.dtype)
             return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
@@ -852,14 +889,25 @@ def _full_graph_text_forward(mode: str = "full"):
             candidates[name].detach().clone().requires_grad_(candidates[name].requires_grad)
             for name in arg_names
         ]
-        if mode == "full2":
-            hidden_a, block_a = _raw_loop_body(self, candidates, baked, upto="loop")
-            hidden_states, block_states = _raw_post_loop(
-                self, hidden_a, block_a, candidates, baked
+        if mode in ("full2", "full3"):
+            boundary = (
+                _raw_loop_body(self, candidates, baked, upto="pass1")
+                if mode == "full3"
+                else _raw_loop_body(self, candidates, baked, upto="loop")
             )
+            if mode == "full3":
+                hidden_states, block_states = _raw_loop_passes(
+                    self, *boundary, candidates, baked
+                )
+            else:
+                hidden_states, block_states = _raw_post_loop(
+                    self, *boundary, candidates, baked
+                )
             state["samples_b"] = [
-                hidden_a.detach().clone().requires_grad_(hidden_a.requires_grad),
-                block_a.detach().clone().requires_grad_(block_a.requires_grad),
+                *(
+                    t.detach().clone().requires_grad_(t.requires_grad)
+                    for t in boundary
+                ),
                 *(
                     s.detach().clone().requires_grad_(s.requires_grad)
                     for s in state["samples"]
@@ -909,8 +957,9 @@ def _capture_whole_graphs(text, state, arg_names, baked, mode):
         decoder_layer.gradient_checkpointing = False
     warmup = _layer_graphs_warmup()
 
-    if mode == "full2":
-        shim_a = _WholeForwardCall(text, arg_names, baked, part="loop")
+    if mode in ("full2", "full3"):
+        part_a = "pass1" if mode == "full3" else "loop"
+        shim_a = _WholeForwardCall(text, arg_names, baked, part=part_a)
         try:
             graphed_a = torch.cuda.make_graphed_callables(
                 (shim_a,),
@@ -919,9 +968,15 @@ def _capture_whole_graphs(text, state, arg_names, baked, mode):
                 allow_unused_input=True,
             )[0]
         except Exception as exc:
-            raise RuntimeError(f"loop-half: {type(exc).__name__}: {exc}") from exc
-        arg_names_b = ["hidden_states", "block_states", *arg_names]
-        shim_b = _WholeForwardCall(text, arg_names_b, baked, part="b")
+            raise RuntimeError(f"{part_a}-half: {type(exc).__name__}: {exc}") from exc
+        part_b, boundary_names = (
+            ("passes", ["prev_hidden_states", "prev_block_states",
+                        "pre_loop_hidden_states", "pre_loop_block_states"])
+            if mode == "full3"
+            else ("b", ["hidden_states", "block_states"])
+        )
+        arg_names_b = [*boundary_names, *arg_names]
+        shim_b = _WholeForwardCall(text, arg_names_b, baked, part=part_b)
         try:
             graphed_b = torch.cuda.make_graphed_callables(
                 (shim_b,),
