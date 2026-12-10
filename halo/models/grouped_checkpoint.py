@@ -19,11 +19,13 @@ import torch
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.utils import TransformersKwargs
 
+
 def _group_size() -> int:
     try:
         return int(os.environ.get("HALO_CKPT_GROUP", "0"))
     except ValueError:
         return 0
+
 
 def install_grouped_checkpoint(model) -> int:
     """Wrap the loop text-model's forward so each group of G layers runs under one checkpoint. Returns the
@@ -45,6 +47,7 @@ def install_grouped_checkpoint(model) -> int:
     print(f"[grpckpt] grouped checkpointing installed on {type(text).__name__}: {group} layers per call", flush=True)
     return group
 
+
 def _loop_text_model(model):
     """The text model under any wrapper depth (PeftModel → ForCausalLM → model, or a VLM's language_model).
     ``loop_layer_index_start`` lives on the text config only, so the scan cannot land on a parent."""
@@ -54,6 +57,7 @@ def _loop_text_model(model):
         if hasattr(cand, "layers") and hasattr(cfg, "loop_layer_index_start"):
             return cand
     return None
+
 
 def _grouped_text_forward(group: int):
     from transformers.masking_utils import (
@@ -241,14 +245,17 @@ def _grouped_text_forward(group: int):
 
 _GRAPHS_SAMPLE_RG = 0
 
+
 def _layer_graphs_enabled() -> bool:
     return os.environ.get("HALO_LAYER_GRAPHS", "0") not in ("", "0")
+
 
 def _layer_graphs_warmup() -> int:
     try:
         return int(os.environ.get("HALO_GRAPHS_WARMUP", "3"))
     except ValueError:
         return 3
+
 
 class _GraphedLayerCall(torch.nn.Module):
     """One (layer, pass-role) invocation as a Module: ``make_graphed_callables`` appends a Module's
@@ -277,6 +284,7 @@ class _GraphedLayerCall(torch.nn.Module):
             )
         return new_hidden, block_states
 
+
 def install_layer_graphs(model) -> int:
     """Wrap the loop text-model's forward so every (layer, pass) replays a captured CUDA graph after a
     one-time recording+capture step. Returns 1 when installed, 0 when disabled or not the loop family."""
@@ -298,6 +306,7 @@ def install_layer_graphs(model) -> int:
     # stdout, not logger: compare.py's child processes don't surface INFO logging.
     print(f"[layergraphs] dual-graph layers installed on {cls.__name__}", flush=True)
     return 1
+
 
 def _graphed_text_forward():
     from transformers.masking_utils import (
@@ -511,6 +520,7 @@ def _graphed_text_forward():
 
     return forward
 
+
 def _capture_layer_graphs(state):
     """Build one ``_GraphedLayerCall`` per recorded invocation and capture them all in execution order so
     the shared pool's fwd-1..N / bwd-N..1 contract matches the live workload. The layers' own checkpoint
@@ -534,6 +544,7 @@ def _capture_layer_graphs(state):
         allow_unused_input=True,
     )
     return dict(zip(order, graphed))
+
 
 def _restore_graph_fallback(text, state):
     """Undo everything the graph path touched so the stock checkpointed forward works again."""
