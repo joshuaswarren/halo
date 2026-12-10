@@ -447,33 +447,6 @@ def _graphed_text_forward():
                 **kwargs,
             )
 
-        # Cached mask/distance/position tensors are the SAME objects every step for a fixed point, so the
-        # recorded layer callables bake them (the captured graph reads their fixed memory) instead of paying
-        # ~4 strided input copies per layer per step. Once graphs exist a rebuild would strand those baked
-        # objects, so content drift after capture is a hard error rather than a silent stale mask.
-        mask_stable = default_position_ids and cache is None
-        if (
-            state["ready"]
-            and state.get("stable_masks") is not None
-            and causal_mask_mapping is not state["stable_masks"]
-        ):
-            raise RuntimeError(
-                "[layergraphs] mask/position inputs drifted after capture: baked masks would be stale"
-            )
-        if mask_stable:
-            if not state["ready"]:
-                state["stable_masks"] = causal_mask_mapping
-            state["stable_kwarg_ids"] = {
-                id(causal_mask_mapping["full_attention"]),
-                id(causal_mask_mapping["sliding_attention"]),
-                id(causal_mask_mapping["linear_attention"]),
-                id(relative_distance_mapping["full_attention"]),
-                id(relative_distance_mapping["sliding_attention"]),
-                id(position_ids),
-            }
-        else:
-            state["stable_kwarg_ids"] = frozenset()
-
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
         num_loop_layers = loop_end - loop_start
@@ -486,6 +459,9 @@ def _graphed_text_forward():
         state["layers"] = layers
         ready = state["ready"]
         if not ready:
+            state["aux"] = os.environ.get("HALO_GRAPHS_AUX", "0").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
             state["order"] = []
             state["samples"] = {}
             state["specs"] = {}
@@ -552,9 +528,8 @@ def _graphed_text_forward():
             base_vals = {"hidden_states": hidden_states, "block_states": block_states}
             if messages is not None:
                 base_vals["messages"] = messages
-            stable_ids = state["stable_kwarg_ids"]
             for name, val in [*base_vals.items(), *kw.items()]:
-                if isinstance(val, torch.Tensor) and id(val) not in stable_ids:
+                if isinstance(val, torch.Tensor):
                     tensor_names.append(name)
                     samples[name] = val
                 else:
@@ -577,31 +552,28 @@ def _graphed_text_forward():
                     messages = None
                 else:
                     mkey = ("msg", key[0], loop_layer_idx)
-                    if ready:
-                        shim = state["shims"].get(mkey)
-                        messages = (
-                            shim(prev_block_states, prev_hidden_states)
-                            if shim is not None
-                            else self.message_input(prev_block_states, prev_hidden_states, loop_layer_idx)
-                        )
+                    shim = state["shims"].get(mkey) if ready else None
+                    if shim is not None:
+                        messages = shim(prev_block_states, prev_hidden_states)
                     else:
                         messages = self.message_input(
                             prev_block_states, prev_hidden_states, loop_layer_idx
                         )
-                        # One callable per (pass, layer): the shared capture pool gives each graphed
-                        # callable a fixed output region, so a second same-step replay of one callable
-                        # would clobber the first call's saved-for-backward tensors.
-                        state["order"].append(mkey)
-                        state["samples"][mkey] = {
-                            "block_states": prev_block_states,
-                            "partial_block_states": prev_hidden_states,
-                        }
-                        state["specs"][mkey] = (
-                            "msg",
-                            (self.message_input, loop_layer_idx),
-                            ["block_states", "partial_block_states"],
-                            {},
-                        )
+                        if not ready and state["aux"]:
+                            # One callable per (pass, layer): the shared capture pool gives each graphed
+                            # callable a fixed output region, so a second same-step replay of one
+                            # callable would clobber the first call's saved-for-backward tensors.
+                            state["order"].append(mkey)
+                            state["samples"][mkey] = {
+                                "block_states": prev_block_states,
+                                "partial_block_states": prev_hidden_states,
+                            }
+                            state["specs"][mkey] = (
+                                "msg",
+                                (self.message_input, loop_layer_idx),
+                                ["block_states", "partial_block_states"],
+                                {},
+                            )
                 hidden_states, block_states = call_layer(
                     decoder_layer, key, hidden_states, block_states, messages, cache_offset
                 )
@@ -642,25 +614,22 @@ def _graphed_text_forward():
             seg(layers[loop_end:], "post", False), hidden_states, block_states, None, None, 0
         )
 
-        if ready:
-            tail_shim = state["shims"].get(("tail",))
-            if tail_shim is not None:
-                hidden_states = tail_shim(block_states, hidden_states)
-            else:
-                hidden_states = self.final_input(block_states, hidden_states)[0]
-                hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+        tail_shim = state["shims"].get(("tail",)) if ready else None
+        if tail_shim is not None:
+            hidden_states = tail_shim(block_states, hidden_states)
         else:
-            state["order"].append(("tail",))
-            state["samples"][("tail",)] = {
-                "block_states": block_states,
-                "hidden_states": hidden_states,
-            }
-            state["specs"][("tail",)] = (
-                "tail",
-                (self, inputs_embeds.dtype),
-                ["block_states", "hidden_states"],
-                {},
-            )
+            if not ready and state["aux"]:
+                state["order"].append(("tail",))
+                state["samples"][("tail",)] = {
+                    "block_states": block_states,
+                    "hidden_states": hidden_states,
+                }
+                state["specs"][("tail",)] = (
+                    "tail",
+                    (self, inputs_embeds.dtype),
+                    ["block_states", "hidden_states"],
+                    {},
+                )
             hidden_states = self.final_input(block_states, hidden_states)[0]
             hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
 
