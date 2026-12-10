@@ -115,6 +115,12 @@ def _grouped_text_forward(group: int):
         ckpt = self.layers[0]._gradient_checkpointing_func
         layers = list(self.layers)
 
+        # ``cls.forward`` on each layer is transformers' checkpointing wrapper: the group calls ``.forward``
+        # so the wrapper is the inner one inside the checkpoint, where on the recompute pass (grad enabled) it
+        # would engage a nested checkpoint and null the cache kwargs — diverging from the pass it replays.
+        for decoder_layer in layers:
+            decoder_layer.gradient_checkpointing = False
+
         def layer_kwargs(decoder_layer):
             return dict(
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
@@ -152,6 +158,14 @@ def _grouped_text_forward(group: int):
             """``segment`` items are (layer, kw, loop_idx) triples; each group of ``group`` runs under one
             checkpoint call whose saved tensors are the group's inputs."""
             for i in range(0, len(segment), group):
+                # A reentrant checkpoint's outputs carry a gradient only if an input does; the layers bypass
+                # ``__call__`` (and its gradient-carrying-input fix), so the group's first float tensor is
+                # marked instead — the same detached-alias semantics as the stock path.
+                if torch.is_grad_enabled() and not any(
+                    isinstance(arg, torch.Tensor) and arg.requires_grad
+                    for arg in (hidden_states, block_states, prev_block_states, prev_hidden_states)
+                ):
+                    hidden_states = hidden_states.detach().requires_grad_()
                 hidden_states, block_states = ckpt(
                     run_group,
                     hidden_states,
