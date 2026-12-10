@@ -35,24 +35,26 @@ def install_grouped_checkpoint(model) -> int:
         return 0
     text = _loop_text_model(model)
     if text is None:
+        print(f"[grpckpt] HALO_CKPT_GROUP={group} set but no loop text model found under {type(model).__name__}", flush=True)
         return 0
     cls = type(text)
     if getattr(cls, "_grouped_ckpt_installed", False):
         return group
     cls.forward = _grouped_text_forward(group)
     cls._grouped_ckpt_installed = True
+    # stdout, not logger: compare.py's child processes don't surface INFO logging, and the last
+    # verification job ran with the install silently skipped.
+    print(f"[grpckpt] grouped checkpointing installed on {type(text).__name__}: {group} layers per call", flush=True)
     return group
 
 
 def _loop_text_model(model):
-    candidates = [model, getattr(model, "model", None)]
-    for cand in list(candidates):
-        inner = getattr(cand, "language_model", None)
-        if inner is not None:
-            candidates.append(inner)
-    for cand in candidates:
+    """The text model under any wrapper depth (PeftModel → ForCausalLM → model, or a VLM's language_model).
+    ``loop_layer_index_start`` lives on the text config only, so the scan cannot land on a parent."""
+    modules = model.modules() if hasattr(model, "modules") else [model]
+    for cand in modules:
         cfg = getattr(cand, "config", None)
-        if cand is not None and hasattr(cand, "layers") and hasattr(cfg, "loop_layer_index_start"):
+        if hasattr(cand, "layers") and hasattr(cfg, "loop_layer_index_start"):
             return cand
     return None
 
