@@ -289,6 +289,32 @@ class _GraphedLayerCall(torch.nn.Module):
         return new_hidden, block_states
 
 
+class _GraphedMessageCall(torch.nn.Module):
+    """One (pass, loop-layer) ``message_input`` invocation as a Module. ``loop_layer_idx`` is baked:
+    it only indexes ``message_module.query``, which rides the graph's parameter input surface."""
+
+    def __init__(self, message_module, loop_layer_idx):
+        super().__init__()
+        self.message_module = message_module
+        self.loop_layer_idx = loop_layer_idx
+
+    def forward(self, block_states, partial_block_states):
+        return self.message_module(block_states, partial_block_states, self.loop_layer_idx)
+
+
+class _GraphedTailCall(torch.nn.Module):
+    """``final_input`` + ``norm`` + the final dtype cast as one captured callable."""
+
+    def __init__(self, final_input, norm, dtype):
+        super().__init__()
+        self.final_input = final_input
+        self.norm = norm
+        self.dtype = dtype
+
+    def forward(self, block_states, hidden_states):
+        return self.norm(self.final_input(block_states, hidden_states)[0]).to(self.dtype)
+
+
 def install_layer_graphs(model) -> int:
     """Wrap the loop text-model's forward so the model replays captured CUDA graphs after a one-time
     recording+capture step. Returns 1 when installed, 0 when disabled or not the loop family.
@@ -341,7 +367,7 @@ def _graphed_text_forward():
         state = self.__dict__.setdefault(
             "_layer_graph_state", {"ready": False, "failed": False, "layers": None}
         )
-        if state["failed"] or not self.training or not torch.is_grad_enabled():
+        if not self.training or not torch.is_grad_enabled():
             return type(self)._graph_fallback_forward(
                 self,
                 input_ids=input_ids,
@@ -359,27 +385,53 @@ def _graphed_text_forward():
             inputs_embeds = self.embed_tokens(input_ids)
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
-        if position_ids is None:
+        default_position_ids = position_ids is None
+        if default_position_ids:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
+        # Masks and relative distances depend only on (shape, dtype, device) for a training step:
+        # build once per point instead of once per step. Caller-supplied attention_mask/position_ids
+        # or a live cache bypass the cache entirely.
+        mask_cacheable = attention_mask is None and default_position_ids and cache is None
+        mask_key = (inputs_embeds.shape, inputs_embeds.dtype, inputs_embeds.device)
+        cached_masks = state.get("mask_cache")
+        if mask_cacheable and cached_masks is not None and cached_masks[0] == mask_key:
+            causal_mask_mapping, relative_distance_mapping = cached_masks[1], cached_masks[2]
+        else:
+            if not isinstance(causal_mask_mapping := attention_mask, dict):
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                    "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+                }
+            relative_distance_mapping = {
+                "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
+                "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
             }
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-            }
-        relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
-        }
+            if mask_cacheable:
+                state["mask_cache"] = (mask_key, causal_mask_mapping, relative_distance_mapping)
+
+        if state["failed"]:
+            # Pass the (cached) mask dict straight in: the stock forward accepts a prebuilt mapping,
+            # so the un-graphed points skip the per-step mask construction too.
+            return type(self)._graph_fallback_forward(
+                self,
+                input_ids=None,
+                attention_mask=causal_mask_mapping,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
 
         loop_start = self.config.loop_layer_index_start
         loop_end = self.config.loop_layer_index_end
@@ -425,7 +477,7 @@ def _graphed_text_forward():
         def call_layer(decoder_layer, key, hidden_states, block_states, messages, cache_offset):
             kw = layer_kwargs(decoder_layer, cache_offset)
             if ready:
-                names = state["specs"][key][1]
+                names = state["specs"][key][2]
                 arg_vals = {"hidden_states": hidden_states, "block_states": block_states}
                 if messages is not None:
                     arg_vals["messages"] = messages
@@ -467,7 +519,7 @@ def _graphed_text_forward():
                     baked[name] = val
             state["order"].append(key)
             state["samples"][key] = samples
-            state["specs"][key] = (decoder_layer, tensor_names, baked)
+            state["specs"][key] = ("layer", decoder_layer, tensor_names, baked)
             new_hidden = decoder_layer.forward(
                 hidden_states, block_states, *(() if messages is None else (messages,)), **kw
             )
@@ -479,11 +531,35 @@ def _graphed_text_forward():
 
         def run_segment(segment, hidden_states, block_states, prev_block_states, prev_hidden_states, cache_offset):
             for decoder_layer, key, loop_layer_idx in segment:
-                messages = (
-                    None
-                    if loop_layer_idx is None
-                    else self.message_input(prev_block_states, prev_hidden_states, loop_layer_idx)
-                )
+                if loop_layer_idx is None:
+                    messages = None
+                else:
+                    mkey = ("msg", key[0], loop_layer_idx)
+                    if ready:
+                        shim = state["shims"].get(mkey)
+                        messages = (
+                            shim(prev_block_states, prev_hidden_states)
+                            if shim is not None
+                            else self.message_input(prev_block_states, prev_hidden_states, loop_layer_idx)
+                        )
+                    else:
+                        messages = self.message_input(
+                            prev_block_states, prev_hidden_states, loop_layer_idx
+                        )
+                        # One callable per (pass, layer): the shared capture pool gives each graphed
+                        # callable a fixed output region, so a second same-step replay of one callable
+                        # would clobber the first call's saved-for-backward tensors.
+                        state["order"].append(mkey)
+                        state["samples"][mkey] = {
+                            "block_states": prev_block_states,
+                            "partial_block_states": prev_hidden_states,
+                        }
+                        state["specs"][mkey] = (
+                            "msg",
+                            (self.message_input, loop_layer_idx),
+                            ["block_states", "partial_block_states"],
+                            {},
+                        )
                 hidden_states, block_states = call_layer(
                     decoder_layer, key, hidden_states, block_states, messages, cache_offset
                 )
@@ -524,16 +600,44 @@ def _graphed_text_forward():
             seg(layers[loop_end:], "post", False), hidden_states, block_states, None, None, 0
         )
 
-        hidden_states = self.final_input(block_states, hidden_states)[0]
-        hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+        if ready:
+            tail_shim = state["shims"].get(("tail",))
+            if tail_shim is not None:
+                hidden_states = tail_shim(block_states, hidden_states)
+            else:
+                hidden_states = self.final_input(block_states, hidden_states)[0]
+                hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+        else:
+            state["order"].append(("tail",))
+            state["samples"][("tail",)] = {
+                "block_states": block_states,
+                "hidden_states": hidden_states,
+            }
+            state["specs"][("tail",)] = (
+                "tail",
+                (self, inputs_embeds.dtype),
+                ["block_states", "hidden_states"],
+                {},
+            )
+            hidden_states = self.final_input(block_states, hidden_states)[0]
+            hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
 
         if not ready:
             for layer, fn in state.pop("ckpt_funcs", {}).items():
                 layer._gradient_checkpointing_func = fn
             try:
                 state["shims"] = _capture_layer_graphs(state)
+                try:
+                    state["shims"].update(_capture_aux_graphs(state))
+                except Exception as aux_exc:
+                    # Aux capture has its own pool and its own failure domain: keep the layer graphs.
+                    print(
+                        f"[layergraphs] aux capture failed, messages/tail stay eager: "
+                        f"{type(aux_exc).__name__}: {aux_exc}",
+                        flush=True,
+                    )
                 state["ready"] = True
-                print(f"[layergraphs] captured {len(state['order'])} layer-pass graphs", flush=True)
+                print(f"[layergraphs] captured {len(state['shims'])} graphs", flush=True)
             except Exception as exc:
                 state["failed"] = True
                 _restore_graph_fallback(self, state)
@@ -554,11 +658,11 @@ def _capture_layer_graphs(state):
     the graph cannot replay."""
     for decoder_layer in state["layers"]:
         decoder_layer.gradient_checkpointing = False
-    order = state["order"]
+    order = [key for key in state["order"] if state["specs"][key][0] == "layer"]
     callables = tuple(
-        _GraphedLayerCall(layer, names, baked)
+        _GraphedLayerCall(target, names, baked)
         for key in order
-        for layer, names, baked in (state["specs"][key],)
+        for _, target, names, baked in (state["specs"][key],)
     )
     # Sample args must be detached clones: make_graphed_callables calls func(*args) directly on them in
     # warmup and capture, and the recorded tensors carry grad_fn edges into the live step-1 graph. An
@@ -569,12 +673,46 @@ def _capture_layer_graphs(state):
             .detach()
             .clone()
             .requires_grad_(state["samples"][key][name].requires_grad)
-            for name in state["specs"][key][1]
+            for name in state["specs"][key][2]
         )
         for key in order
     )
     graphed = torch.cuda.make_graphed_callables(
         callables,
+        sample_args,
+        num_warmup_iters=_layer_graphs_warmup(),
+        allow_unused_input=True,
+    )
+    return dict(zip(order, graphed))
+
+
+def _capture_aux_graphs(state):
+    """Capture the non-layer eager islands (message_input calls, final_input+norm tail) in a second,
+    isolated ``make_graphed_callables`` call: separate pool, separate failure domain."""
+    order = [key for key in state["order"] if state["specs"][key][0] in ("msg", "tail")]
+    if not order:
+        return {}
+    callables = []
+    for key in order:
+        kind, target, _, _ = state["specs"][key]
+        if kind == "msg":
+            module, loop_layer_idx = target
+            callables.append(_GraphedMessageCall(module, loop_layer_idx))
+        else:
+            text, dtype = target
+            callables.append(_GraphedTailCall(text.final_input, text.norm, dtype))
+    sample_args = tuple(
+        tuple(
+            state["samples"][key][name]
+            .detach()
+            .clone()
+            .requires_grad_(state["samples"][key][name].requires_grad)
+            for name in state["specs"][key][2]
+        )
+        for key in order
+    )
+    graphed = torch.cuda.make_graphed_callables(
+        tuple(callables),
         sample_args,
         num_warmup_iters=_layer_graphs_warmup(),
         allow_unused_input=True,
