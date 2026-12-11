@@ -271,6 +271,28 @@ def _layer_graphs_stride() -> int:
         return 1
 
 
+# Measured on B200: one graphed layer call retains ~15 GiB at 10k tokens (inputs + outputs +
+# saved-for-backward in the shared capture pool), i.e. ~1.5 MiB/token. 1.7 adds margin.
+_GRAPH_RETENTION_BYTES_PER_TOKEN = 1_700_000
+
+
+def _layer_graphs_budget() -> int:
+    """HALO_GRAPHS_FREE_GIB: free VRAM (GiB) to leave uncommitted for the optimizer/backward when
+    sizing graph coverage. 0 = no budget, capture every recorded call (default)."""
+    try:
+        return max(0, int(os.environ.get("HALO_GRAPHS_FREE_GIB", "0")))
+    except ValueError:
+        return 0
+
+
+def _tokens_per_call(state, order) -> int:
+    for key in order:
+        for t in state["samples"][key].values():
+            if isinstance(t, torch.Tensor) and t.dim() >= 2:
+                return t.shape[0] * t.shape[1]
+    return 0
+
+
 def _graphs_compile() -> bool:
     return os.environ.get("HALO_GRAPHS_COMPILE", "0").strip().lower() in (
         "1", "true", "yes", "on"
@@ -703,13 +725,28 @@ def _capture_layer_graphs(state):
     wrappers must be off before capture: ``torch.utils.checkpoint`` inside a capture nests RNG bookkeeping
     the graph cannot replay."""
     order = [key for key in state["order"] if state["specs"][key][0] == "layer"]
+    total = len(order)
     stride = _layer_graphs_stride()
+    reserve_gib = _layer_graphs_budget()
+    if reserve_gib and torch.cuda.is_available():
+        free_bytes = torch.cuda.mem_get_info()[0] - reserve_gib * (1 << 30)
+        est_per_call = _GRAPH_RETENTION_BYTES_PER_TOKEN * _tokens_per_call(state, order)
+        n_fit = max(0, int(free_bytes // max(1, est_per_call)))
+        n = min(total, n_fit)
+        if n == 0:
+            print(
+                f"[layergraphs] HALO_GRAPHS_FREE_GIB={reserve_gib}: 0 calls fit "
+                f"(est {est_per_call / (1 << 30):.1f} GiB/graph, free {free_bytes / (1 << 30):.1f} GiB), "
+                f"all layers stay checkpointed",
+                flush=True,
+            )
+            return {}
+        stride = max(stride, -(-total // n))
     if stride > 1:
-        total = len(order)
         order = order[::stride]
         print(
-            f"[layergraphs] selective coverage HALO_GRAPHS_EVERY={stride}: "
-            f"{len(order)}/{total} layer calls graphed, rest stay checkpointed",
+            f"[layergraphs] selective coverage: {len(order)}/{total} layer calls graphed "
+            f"(stride {stride}), rest stay checkpointed",
             flush=True,
         )
     graphed_layers = {id(state["specs"][key][1]) for key in order}
