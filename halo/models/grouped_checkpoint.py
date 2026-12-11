@@ -285,6 +285,23 @@ def _layer_graphs_budget() -> int:
         return 0
 
 
+def _layer_graphs_stride_table(tokens: int) -> int:
+    """HALO_GRAPHS_STRIDE_TABLE: comma list of ``max_tokens:stride`` — first entry whose max_tokens
+    covers the call's token count wins. Which calls get graphed matters as much as how many (the
+    subset decides the win), and n_fit jitters run to run at the free-memory boundary; the table
+    pins the measured-best subset per size class deterministically. Memory still raises the stride
+    above the table value when fewer calls fit."""
+    raw = os.environ.get("HALO_GRAPHS_STRIDE_TABLE", "")
+    try:
+        for entry in raw.split(","):
+            bound, _, stride = entry.partition(":")
+            if tokens <= int(bound):
+                return max(1, int(stride))
+    except ValueError:
+        pass
+    return 1
+
+
 def _layer_graphs_reserve_cap() -> int:
     """HALO_GRAPHS_RESERVE_GIB: absolute cap (GiB) on the total memory graphed calls may pin in the
     shared capture pool, independent of current free VRAM. Per-call retention scales with tokens, so
@@ -736,12 +753,13 @@ def _capture_layer_graphs(state):
     the graph cannot replay."""
     order = [key for key in state["order"] if state["specs"][key][0] == "layer"]
     total = len(order)
-    stride = _layer_graphs_stride()
+    tokens_per_call = _tokens_per_call(state, order)
+    stride = max(_layer_graphs_stride(), _layer_graphs_stride_table(tokens_per_call))
     reserve_gib = _layer_graphs_budget()
     cap_gib = _layer_graphs_reserve_cap()
     if (reserve_gib or cap_gib) and torch.cuda.is_available():
         free_bytes = torch.cuda.mem_get_info()[0] - reserve_gib * (1 << 30)
-        est_per_call = _GRAPH_RETENTION_BYTES_PER_TOKEN * _tokens_per_call(state, order)
+        est_per_call = _GRAPH_RETENTION_BYTES_PER_TOKEN * tokens_per_call
         n_fit = max(0, int(free_bytes // max(1, est_per_call)))
         if cap_gib:
             n_fit = min(n_fit, int(cap_gib * (1 << 30) // max(1, est_per_call)))
