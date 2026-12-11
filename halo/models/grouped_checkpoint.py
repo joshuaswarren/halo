@@ -261,6 +261,16 @@ def _layer_graphs_warmup() -> int:
         return 3
 
 
+def _layer_graphs_stride() -> int:
+    """HALO_GRAPHS_EVERY: capture every n-th recorded layer invocation (default 1 = all). Selective
+    coverage spreads captured graphs evenly across pre/loop/post segments; invocations left out keep
+    their checkpointed stock call, so step-1 semantics and recompute memory savings are preserved."""
+    try:
+        return max(1, int(os.environ.get("HALO_GRAPHS_EVERY", "1")))
+    except ValueError:
+        return 1
+
+
 def _graphs_compile() -> bool:
     return os.environ.get("HALO_GRAPHS_COMPILE", "0").strip().lower() in (
         "1", "true", "yes", "on"
@@ -514,7 +524,8 @@ def _graphed_text_forward():
 
         def call_layer(decoder_layer, key, hidden_states, block_states, messages, cache_offset):
             kw = layer_kwargs(decoder_layer, cache_offset)
-            if ready:
+            shim = state["shims"].get(key) if ready else None
+            if shim is not None:
                 names = state["specs"][key][2]
                 arg_vals = {"hidden_states": hidden_states, "block_states": block_states}
                 if messages is not None:
@@ -536,28 +547,31 @@ def _graphed_text_forward():
                             )
                         arg = arg.detach().requires_grad_(True)
                     args.append(arg)
-                return state["shims"][key](*args)
+                return shim(*args)
 
-            # Recording pass: run the stock per-layer-checkpointed call so step-1 memory and semantics are
-            # unchanged; record the real tensor args (their requires_grad pattern must match the graph's).
+            # Recording pass, or an invocation left outside selective coverage (HALO_GRAPHS_EVERY): run
+            # the stock per-layer-checkpointed call so memory and semantics are unchanged. On the
+            # recording pass, record the real tensor args (their requires_grad pattern must match the
+            # graph's).
             if not any(
                 isinstance(arg, torch.Tensor) and arg.requires_grad
                 for arg in (hidden_states, block_states, messages)
             ):
                 hidden_states = hidden_states.detach().requires_grad_()
-            tensor_names, baked, samples = [], {}, {}
-            base_vals = {"hidden_states": hidden_states, "block_states": block_states}
-            if messages is not None:
-                base_vals["messages"] = messages
-            for name, val in [*base_vals.items(), *kw.items()]:
-                if isinstance(val, torch.Tensor):
-                    tensor_names.append(name)
-                    samples[name] = val
-                else:
-                    baked[name] = val
-            state["order"].append(key)
-            state["samples"][key] = samples
-            state["specs"][key] = ("layer", decoder_layer, tensor_names, baked)
+            if not ready:
+                tensor_names, baked, samples = [], {}, {}
+                base_vals = {"hidden_states": hidden_states, "block_states": block_states}
+                if messages is not None:
+                    base_vals["messages"] = messages
+                for name, val in [*base_vals.items(), *kw.items()]:
+                    if isinstance(val, torch.Tensor):
+                        tensor_names.append(name)
+                        samples[name] = val
+                    else:
+                        baked[name] = val
+                state["order"].append(key)
+                state["samples"][key] = samples
+                state["specs"][key] = ("layer", decoder_layer, tensor_names, baked)
             new_hidden = decoder_layer.forward(
                 hidden_states, block_states, *(() if messages is None else (messages,)), **kw
             )
@@ -688,9 +702,20 @@ def _capture_layer_graphs(state):
     the shared pool's fwd-1..N / bwd-N..1 contract matches the live workload. The layers' own checkpoint
     wrappers must be off before capture: ``torch.utils.checkpoint`` inside a capture nests RNG bookkeeping
     the graph cannot replay."""
-    for decoder_layer in state["layers"]:
-        decoder_layer.gradient_checkpointing = False
     order = [key for key in state["order"] if state["specs"][key][0] == "layer"]
+    stride = _layer_graphs_stride()
+    if stride > 1:
+        total = len(order)
+        order = order[::stride]
+        print(
+            f"[layergraphs] selective coverage HALO_GRAPHS_EVERY={stride}: "
+            f"{len(order)}/{total} layer calls graphed, rest stay checkpointed",
+            flush=True,
+        )
+    graphed_layers = {id(state["specs"][key][1]) for key in order}
+    for decoder_layer in state["layers"]:
+        if id(decoder_layer) in graphed_layers:
+            decoder_layer.gradient_checkpointing = False
     callables = tuple(
         _GraphedLayerCall(target, names, baked)
         for key in order
