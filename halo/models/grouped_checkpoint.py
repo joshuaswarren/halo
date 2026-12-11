@@ -261,6 +261,26 @@ def _layer_graphs_warmup() -> int:
         return 3
 
 
+def _graphs_compile() -> bool:
+    return os.environ.get("HALO_GRAPHS_COMPILE", "0").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
+def _compiled_layer_forward(layer):
+    """Inductor-fused forward for a loop layer, compiled once per layer object and shared by its
+    pass-role callables. ``max-autotune-no-cudagraphs`` requests fusion + Triton autotune for the
+    kernels that land inside the CUDA graph; Inductor's own graph wrapper stays off because
+    ``make_graphed_callables`` owns the graphs."""
+    fn = getattr(layer, "_graphs_compiled_forward", None)
+    if fn is None:
+        fn = torch.compile(
+            layer.forward, mode="max-autotune-no-cudagraphs", dynamic=False
+        )
+        layer._graphs_compiled_forward = fn
+    return fn
+
+
 class _GraphedLayerCall(torch.nn.Module):
     """One (layer, pass-role) invocation as a Module: ``make_graphed_callables`` appends a Module's
     parameters to the graph's input surface, so attention LoRA and message gates still train through
@@ -271,6 +291,7 @@ class _GraphedLayerCall(torch.nn.Module):
         self.layer = layer
         self.arg_names = arg_names
         self.baked_kwargs = baked_kwargs
+        self._layer_fn = _compiled_layer_forward(layer) if _graphs_compile() else layer.forward
 
     def forward(self, *args):
         vals = dict(zip(self.arg_names, args))
@@ -279,7 +300,7 @@ class _GraphedLayerCall(torch.nn.Module):
         messages = vals.pop("messages", None)
         kw = dict(self.baked_kwargs)
         kw.update(vals)
-        new_hidden = self.layer.forward(
+        new_hidden = self._layer_fn(
             hidden_states, block_states, *(() if messages is None else (messages,)), **kw
         )
         if self.layer.is_block_boundary:
