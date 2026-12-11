@@ -285,6 +285,16 @@ def _layer_graphs_budget() -> int:
         return 0
 
 
+def _layer_graphs_reserve_cap() -> int:
+    """HALO_GRAPHS_RESERVE_GIB: absolute cap (GiB) on the total memory graphed calls may pin in the
+    shared capture pool, independent of current free VRAM. Per-call retention scales with tokens, so
+    a fixed cap widens coverage at small points and tightens it at xmax. 0 = no cap (default)."""
+    try:
+        return max(0, int(os.environ.get("HALO_GRAPHS_RESERVE_GIB", "0")))
+    except ValueError:
+        return 0
+
+
 def _tokens_per_call(state, order) -> int:
     for key in order:
         for t in state["samples"][key].values():
@@ -728,10 +738,13 @@ def _capture_layer_graphs(state):
     total = len(order)
     stride = _layer_graphs_stride()
     reserve_gib = _layer_graphs_budget()
-    if reserve_gib and torch.cuda.is_available():
+    cap_gib = _layer_graphs_reserve_cap()
+    if (reserve_gib or cap_gib) and torch.cuda.is_available():
         free_bytes = torch.cuda.mem_get_info()[0] - reserve_gib * (1 << 30)
         est_per_call = _GRAPH_RETENTION_BYTES_PER_TOKEN * _tokens_per_call(state, order)
         n_fit = max(0, int(free_bytes // max(1, est_per_call)))
+        if cap_gib:
+            n_fit = min(n_fit, int(cap_gib * (1 << 30) // max(1, est_per_call)))
         n = min(total, n_fit)
         if n == 0:
             print(
