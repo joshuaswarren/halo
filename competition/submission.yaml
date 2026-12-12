@@ -28,7 +28,7 @@ track: "opt-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Inkling-2-Mini SFT step time: fused forward kernels plus launch-count cuts, 3.01x geomean"
@@ -165,8 +165,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal (B200, H200, RTX): the H200 sibling-row measurements (gemma4-26b-a4b-sft-ep2 and gpt-oss-20b-sft-ep2) and B200/RTX bring-up and smoke runs during development"          # which partner platforms you used, and for what
+  url: "https://huggingface.co/spaces/joshuaswarren/halo-inkling2-opt"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -195,15 +195,15 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/joshuaswarren/halo-inkling2-opt"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: ["competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Devin", model: "devin/swe-2-high"}]
-notes: "The result block above is the headline row's canonical-points sweep at head a40b29bd, the commit this file rides on. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
-limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions are model-specific; other models keep only the cross-row changes (optimizer, clipping, CE readback, LoRA, CPU data-prep), whose gain varies by row. Peak-memory cuts (about 23 GiB at seq 1k batch 8) come from the fused head CE and bank reuse; seq 16k and 32k fit on neither side under the memory-gated checkpoint skip (the head fit 16k at 4,391.8 tok/s/GPU before it)."
+notes: "The result block above is the headline row's canonical-points sweep at the verified 3.0126x head 1c16a53a; the submission branch tip b1e4cd4c adds only submission metadata. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
+limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions are model-specific; other models keep only the cross-row changes (optimizer, clipping, CE readback, LoRA, CPU data-prep), whose gain varies by row. Peak-memory cuts (about 23 GiB at seq 1k batch 8) come from the fused head CE and bank reuse. Seq 16k fits on the head alone (4,387.3 tok/s/GPU at batch 1, 73.5 GiB) and seq 32k fits on neither side."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
