@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: modal
+- Best-use tracks: modal, baseten
 - Team lead: @joshuaswarren
 - Branch of the public fork that holds the final code: opt-stack-preview
 
