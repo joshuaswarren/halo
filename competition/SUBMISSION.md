@@ -15,48 +15,48 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-The branch stacks fused CUDA kernels for Inkling-2-Mini's forward with host-side launch reductions that
-every row shares.
+The branch stacks fused CUDA kernels, SM120 hybrid FP8 MoE compute, kernel tile tuning, selective CUDA
+graphs, size-scaled adaptive checkpointing, and host-side launch reductions on the competition base.
 
-On Inkling-2-Mini, the base runs each layer as dozens of small eager ops on a Blackwell GPU that idles
-between them. The stack fuses the softcapped SwiGLU, the message gate, the block attention residual, the
-static and dynamic short convolutions, and the attention L2 clips and output gate into single kernel
-launches. The LM head scores through Liger's fused linear cross-entropy instead of materializing logits,
-attention runs either FlexAttention on a 128x128 cc12.x forward tile with head-major relative logits or a
-fused banded relative-bias kernel, and the frozen expert banks dequantize once per activation-checkpoint
-recompute and prefetch beside the expert dispatch.
+On Inkling-2-Mini, the base runs each layer as dozens of small eager ops on a Blackwell GPU that stalls on
+launches, recomputation, and BF16 MoE expert bandwidth. This stack fuses the softcapped SwiGLU, message gate,
+block attention residual, static and dynamic short convolutions, and attention L2 clips and output gate into
+single kernel launches, scores the LM head through Liger's fused linear cross-entropy, widens BandedAttention's
+forward tile (`BLOCK_N=128`, 1 stage), and speeds up cc12.x BF16 grouped-GEMM `dgrad` tiles (`_MID_WIDE` and
+`_WIDE`). For frozen Inkling-2 expert banks, a hybrid FP8 Triton grouped GEMM uses 1x128 block scaling at
+small batch (`<=96` rows/expert) and rowwise scaling with a single-pass fused GLU+FP8 quantize epilogue at
+larger batch, paired with BF16 straight-through `dgrad` while `_GroupedMMFunction` omits saving `mat_a` when
+expert weights are frozen. Selective per-layer and auxiliary CUDA graphs engage by default at small sequence
+lengths (`<=1536` tokens) with cached masks, while size-scaled adaptive activation-checkpoint skipping
+(up to 25M-element hidden states, accounting for PyTorch allocator slack) cuts recomputation at medium and large
+batches without OOMing at 16k. Frozen expert banks dequantize once per recompute and prefetch beside dispatch.
 
-The cross-row work cuts the per-step launch count and the host syncs that stall compute-bound rows: a
-multi-tensor fused AdamW launch on sm_90 and sm_120, a ``_foreach`` pass for fp32 params, dtype-grouped
-``_foreach`` grad clipping, one stacked fp64 readback for the Liger-CE mask statistics instead of three
-``.item()`` syncs, a ``_foreach`` expert-grad divide, batched gpt_oss auxiliary-loss reductions, one
-grouped GEMM for GptOss's gate and up projections, grouped-GEMM wide-tile pipeline staging on the expert
-GEMMs, fused PEFT LoRA forward and backward epilogues on every dense LoRA row, offline-GRPO row packing,
-and a fused CPU tokenize+pack shard pipeline. EP rows get a
-two-chunk dispatch/combine overlap and ~1 GiB batched weight-push all-gathers.
+Cross-row changes cut launch count and host syncs across models: multi-tensor fused AdamW on `sm_90`/`sm_120`,
+`_foreach` fp32-param and grad-clipping passes, one stacked fp64 Liger-CE readback, `_foreach` expert-grad
+divides, batched `gpt_oss` aux-loss, one grouped GEMM for GptOss gate+up, two-chunk EP dispatch/combine
+overlap, batched weight-push all-gathers, fused PEFT LoRA epilogues, fused Muse Glimmer norms and GLU,
+chunked preference log-prob scoring, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline.
 
 ## Result
 
-Tokens per second per GPU on reference row inkling2-mini-sft-lora-1gpu, 25 steps after one discarded
+Tokens per second per GPU on reference row `inkling2-mini-sft-lora-1gpu`, 25 steps after one discarded
 warm-up launch, 3 interleaved repeats per side, seed 42, on one RTX 6000 PRO. Geometric mean over the 7
-points both sides fit: 1,427.9 to 4,301.7, a gain of 3.0126 (+201.3%), every measured point outside noise
-and every check (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passing on
-every repeat.
+points both sides fit: **1,563.6 to 5,152.9 tok/s/GPU**, a gain of **3.2955 (+229.55%)**, every measured point
+outside noise and every check (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`,
+`loss_mean`) passing on every repeat.
 
-- seq 1k, batch 1: 778.4 → 2,527.4; seq 1k, batch 8: 1,581.9 → 5,032.8
-- seq 2k, batch 1: 1,374.0 → 4,616.3; seq 2k, batch 5: 1,598.4 → 4,824.2
-- seq 4k, batch 1: 1,626.1 → 4,353.7; seq 4k, batch 2: 1,665.9 → 4,759.9
-- seq 8k, batch 1: 1,651.9 → 4,642.8
-- seq 16k, batch 1: does not fit on the base; the head runs it at 4,387.3 tok/s/GPU, 73.5 GiB
+- seq 1k, batch 1: 1,173.3 -> 4,398.5 (3.749x); seq 1k, batch 8: 1,591.2 -> 5,481.2 (3.445x)
+- seq 2k, batch 1: 1,622.8 -> 5,497.0 (3.387x); seq 2k, batch 5: 1,603.0 -> 5,090.6 (3.176x)
+- seq 4k, batch 1: 1,691.7 -> 5,439.4 (3.215x); seq 4k, batch 2: 1,675.1 -> 5,194.5 (3.101x)
+- seq 8k, batch 1: 1,660.2 -> 5,060.5 (3.048x)
+- seq 16k, batch 1: does not fit on the base; head fits at 4,527.9 tok/s/GPU (84.4 GiB)
 - seq 32k, batch 1: fits on neither side
 
-Peak allocated memory rises by design on the smallest points — the adaptive checkpoint skip retains
-activations instead of recomputing them where both a 20 GiB free floor and a per-layer input-size gate
-allow it (65.3 vs 53.6 GiB at seq 1k batch 1, where the gain is +225%); larger points keep full
-checkpointing and use less memory than the base (61.4 vs 84.2 GiB at seq 8k batch 1). The manifest's
-``conditions`` and ``points`` fields
-carry the same numbers with the per-point memory, timing, and gradient-norm detail; the measured result
-JSON sits at ``competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json``.
+Peak allocated memory trades unused free VRAM for throughput: small-batch layer+aux CUDA graphs and 24-layer
+FP8 weights run at 88.2 GiB at seq 1k batch 1 (3.749x gain), size-scaled adaptive checkpointing + 12-layer loop
+FP8 weights run at 87.3 to 92.1 GiB across seq 1k batch 8 through seq 8k batch 1, and full checkpointing at
+seq 16k batch 1 fits at 84.4 GiB where the base OOMs. Full per-point memory, timing, gradient norm, and update
+counts are in `competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json` and `competition/submission.yaml`.
 
 ## How to reproduce
 
@@ -74,9 +74,9 @@ nothing else.
 
 ## Limits
 
-The Inkling-2 fusions are model-specific: other models keep only the cross-row changes, whose gain varies
-by row. Everything was measured on Blackwell; the cc12.x tile choices have no sm_90 counterpart
-measurement. Seq 32k fits on neither side.
+The Inkling-2 fusions and hybrid FP8 MoE path are model-specific; other models keep only the cross-row
+changes, whose gain varies by row. Tile choices target `cc 12.x` (Blackwell RTX 6000 PRO) and have no `sm_90`
+counterpart run for this tip. Seq 32k fits on neither side.
 
 ## Acknowledgment
 

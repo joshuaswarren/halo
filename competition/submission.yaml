@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: ["modal", "baseten"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Inkling-2-Mini SFT step time: fused forward kernels plus launch-count cuts, 3.01x geomean"
+title: "Inkling-2-Mini SFT step time: hybrid FP8 grouped GEMM, SM120 kernel tiles, CUDA graphs, and adaptive checkpointing, 3.30x geomean"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Fused forward kernels and host-side launch reductions stacked on the competition base. On Inkling-2-Mini the softcapped SwiGLU, message gate, block attention residual, short convolutions, attention L2 clips and output gate run as fused CUDA kernels; the head scores through Liger's fused linear cross-entropy; attention runs either FlexAttention on a 128x128 cc12.x tile with head-major relative logits or a fused banded relative-bias kernel; frozen expert banks dequantize once per recompute and prefetch beside the dispatch; a memory-gated gate skips per-layer activation checkpointing while free VRAM stays above 20 GiB, removing the recompute pass at small batch. Cross-row: multi-tensor fused AdamW on sm_90/sm_120, a _foreach fp32-param pass and dtype-grouped _foreach grad clipping, one stacked fp64 Liger-CE readback instead of three .item() syncs, a _foreach expert-grad divide, batched gpt_oss aux-loss, one grouped GEMM for GptOss's gate+up, two-chunk EP dispatch/combine overlap, ~1 GiB batched weight-push all-gathers, fused PEFT LoRA epilogues on every dense LoRA row, fused Muse Glimmer norms and GLU, chunked preference log-prob scoring, offline-GRPO row packing, and a fused CPU tokenize+pack shard pipeline."
+description: "Fused forward kernels, SM120 hybrid FP8 MoE compute, kernel tile tuning, selective CUDA graphs, and host-side launch reductions stacked on the competition base. On Inkling-2-Mini: hybrid FP8 Triton grouped expert GEMM over frozen BF16 experts using 1x128 block scaling at small batch (<=96 rows/expert) and rowwise scaling with a single-pass fused GLU+FP8 quantize epilogue at larger batch, paired with straight-through BF16 grouped_mm_rows dgrad; wider SM120 BandedAttention forward tile (BLOCK_N=128, 1 stage) and tuned cc12.x dgrad wide tiles ((64,128,64,3,4) / (128,128,64,3,8)); _GroupedMMFunction skips saving mat_a when weights are frozen; default-on per-layer and auxiliary CUDA graphs at small sequence length (<=1536 tokens) with cached masks; size-scaled adaptive activation-checkpoint skipping (up to 25M-elem inputs) accounting for PyTorch allocator slack; plus fused softcapped SwiGLU, message gate, block attention residual, short convolutions, attention L2 clips and output gate, Liger fused linear CE head, FlexAttention 128x128 cc12.x tile, and frozen-bank prefetch. Cross-row: multi-tensor fused AdamW on sm_90/sm_120, _foreach fp32-param pass and dtype-grouped grad clipping, stacked fp64 Liger-CE readback, _foreach expert-grad divide, batched gpt_oss aux-loss, one grouped GEMM for GptOss gate+up, two-chunk EP overlap, ~1 GiB batched weight-push all-gathers, fused PEFT LoRA epilogues, fused Muse Glimmer norms/GLU, chunked preference log-prob scoring, offline-GRPO packing, and fused CPU tokenize+pack."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,31 +72,31 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 1427.9
-  value: 4301.7
+  baseline: 1563.6
+  value: 5152.9
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.0126 (+201.26%):
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.2955 (+229.55%):
     the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
     1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
     on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 53.6/65.3; seq 1k, largest batch that fits (8) 84.2/61.4; seq 2k, batch 1 58.0/80.9; seq 2k, largest batch
-    that fits (5) 92.9/64.4; seq 4k, batch 1 66.7/86.5; seq 4k, largest batch that fits (2) 84.2/61.4; seq 8k, batch 1 84.2/61.4;
-    seq 8k, largest batch that fits (1) 84.2/61.4; seq 16k, batch 1 -/73.5; seq 16k, largest batch that fits (1) -/73.5; seq
+    seq 1k, batch 1 53.6/88.2; seq 1k, largest batch that fits (8) 84.2/92.0; seq 2k, batch 1 58.0/87.3; seq 2k, largest batch
+    that fits (5) 92.9/92.1; seq 4k, batch 1 66.7/89.9; seq 4k, largest batch that fits (2) 84.2/92.0; seq 8k, batch 1 84.2/92.0;
+    seq 8k, largest batch that fits (1) 84.2/92.0; seq 16k, batch 1 -/84.4; seq 16k, largest batch that fits (1) -/84.4; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head:
-    seq 1k, batch 1 45.8/40.0; seq 1k, largest batch that fits (8) 49.6/41.2; seq 2k, batch 1 45.5/39.9; seq 2k, largest batch
-    that fits (5) 50.9/41.6; seq 4k, batch 1 46.8/40.4; seq 4k, largest batch that fits (2) 49.8/41.1; seq 8k, batch 1 49.2/41.2;
-    seq 8k, largest batch that fits (1) 49.2/41.2; seq 16k, batch 1 -/43.0; seq 16k, largest batch that fits (1) -/43.0; seq
+    seq 1k, batch 1 30.0/28.5; seq 1k, largest batch that fits (8) 34.5/28.1; seq 2k, batch 1 30.3/27.3; seq 2k, largest batch
+    that fits (5) 36.2/28.6; seq 4k, batch 1 31.8/27.3; seq 4k, largest batch that fits (2) 34.0/28.2; seq 8k, batch 1 34.0/28.2;
+    seq 8k, largest batch that fits (1) 34.0/28.2; seq 16k, batch 1 -/30.4; seq 16k, largest batch that fits (1) -/30.4; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window,
-    base/head: seq 1k, batch 1 51.0/41.7; seq 1k, largest batch that fits (8) 70.6/47.8; seq 2k, batch 1 51.5/41.7; seq 2k,
-    largest batch that fits (5) 77.2/50.2; seq 4k, batch 1 57.1/44.2; seq 4k, largest batch that fits (2) 69.8/48.1; seq 8k,
-    batch 1 69.4/48.3; seq 8k, largest batch that fits (1) 69.4/48.3; seq 16k, batch 1 -/58.1; seq 16k, largest batch that
-    fits (1) -/58.1; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median
-    and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch
+    base/head: seq 1k, batch 1 33.6/29.5; seq 1k, largest batch that fits (8) 55.1/34.1; seq 2k, batch 1 35.4/28.9; seq 2k,
+    largest batch that fits (5) 62.0/36.7; seq 4k, batch 1 41.5/30.3; seq 4k, largest batch that fits (2) 53.7/34.5; seq 8k,
+    batch 1 53.7/34.7; seq 8k, largest batch that fits (1) 53.7/34.7; seq 16k, batch 1 -/44.9; seq 16k, largest batch that
+    fits (1) -/44.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median
+    and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.6; seq 1k, largest batch
     that fits (8) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (5) 0.4 (0.4
     to 0.4)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch
-    1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (- to -)/0.2; seq
-    16k, largest batch that fits (1) - (- to -)/0.2; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) -
+    1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (- to -)/0.3; seq
+    16k, largest batch that fits (1) - (- to -)/0.3; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) -
     (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held
     a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240,
     as the first base repeat; seq 1k, largest batch that fits (8) 240/240, as the first base repeat; seq 2k, batch 1 240/240,
@@ -105,29 +105,30 @@ result:
     as the first base repeat; seq 8k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 778.4
-    value: 2527.4
+    baseline: 1173.3
+    value: 4398.5
   - label: seq 1k, largest batch that fits (8)
-    baseline: 1581.9
-    value: 5032.8
+    baseline: 1591.2
+    value: 5481.2
   - label: seq 2k, batch 1
-    baseline: 1374.0
-    value: 4616.3
+    baseline: 1622.8
+    value: 5497.0
   - label: seq 2k, largest batch that fits (5)
-    baseline: 1598.4
-    value: 4824.2
+    baseline: 1603.0
+    value: 5090.6
   - label: seq 4k, batch 1
-    baseline: 1626.1
-    value: 4353.7
+    baseline: 1691.7
+    value: 5439.4
   - label: seq 4k, largest batch that fits (2)
-    baseline: 1665.9
-    value: 4759.9
+    baseline: 1675.1
+    value: 5194.5
   - label: seq 8k, batch 1
-    baseline: 1651.9
-    value: 4642.8
+    baseline: 1660.2
+    value: 5060.5
   - label: seq 8k, largest batch that fits (1)
-    baseline: 1651.9
-    value: 4642.8
+    baseline: 1660.2
+    value: 5060.5
+
 
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
@@ -202,8 +203,8 @@ writeup: "https://huggingface.co/spaces/joshuaswarren/halo-inkling2-opt"        
                     # a "Platforms used" section.
 artifacts: ["competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Devin", model: "devin/swe-2-high"}]
-notes: "The result block above is the headline row's canonical-points sweep at the verified 3.0126x head 1c16a53a; the submission branch tip b1e4cd4c adds only submission metadata. The same branch verified on other reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
-limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions are model-specific; other models keep only the cross-row changes (optimizer, clipping, CE readback, LoRA, CPU data-prep), whose gain varies by row. Peak-memory cuts (about 23 GiB at seq 1k batch 8) come from the fused head CE and bank reuse. Seq 16k fits on the head alone (4,387.3 tok/s/GPU at batch 1, 73.5 GiB) and seq 32k fits on neither side."
+notes: "The result block above is the headline row's canonical-points sweep at the verified 3.2955x head 2b067982 on 1x NVIDIA RTX PRO 6000 Blackwell (RunPod Secure Cloud, cr.hf.co/whitecircle/halo:blackwell-1.3.0); the submission branch tip adds only this updated submission manifest, SUBMISSION.md, and result artifact. Earlier branch 1c16a53a also verified on sibling reference rows: gemma4-26b-a4b-sft-ep2 1.510x geomean on H200 (2/2 points pass), muse-glimmer-30b-sft-lora-1gpu 1.283x, qwen3-4b-sft-lora-1gpu 1.078x and qwen3-4b-offline-grpo-1gpu 1.321x on RTX 6000 PRO, gpt-oss-20b-sft-ep2 1.0125x on H200."
+limitations: "Measured on one RTX 6000 PRO Blackwell GPU. The Inkling-2 fusions and hybrid FP8 MoE path are model-specific (other models keep only the cross-row changes, whose gain varies by row); cached loop FP8 weights plus size-scaled adaptive checkpointing trade unused free VRAM for throughput (84.4 to 92.1 GiB allocated across points while retaining safety margin). Seq 16k fits on the head alone (4,527.9 tok/s/GPU at batch 1, 84.4 GiB) and seq 32k fits on neither side."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
