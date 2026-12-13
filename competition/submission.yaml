@@ -141,7 +141,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "the reference row pins UltraChat as its workload"
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/joshuaswarren/status/2132044714467840028" # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
