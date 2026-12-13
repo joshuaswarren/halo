@@ -10,15 +10,15 @@ import triton
 import triton.language as tl
 
 from halo.kernels.fused_glu import (
+    GluCombine,
+    _as_rows,
+    _clamped_glu_terms,
     _FusedPackedGLU,
+    _gelu_tanh_terms,
     _glu_backward,
     _halves,
-    _as_rows,
-    _gelu_tanh_terms,
-    _clamped_glu_terms,
     _softcapped_glu_terms,
     fused_glu_enabled,
-    GluCombine,
 )
 
 E4M3_MAX = 448.0
@@ -153,3 +153,194 @@ def glu_fp8_packed(gate_up: torch.Tensor, combine: GluCombine):
 
     fp8, scale = _rowwise_fp8(out)
     return out, fp8, scale
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_fp8_b128_fwd_kernel(
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    fp8_ptr,
+    scale_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    stride_scale,
+    alpha,
+    limit,
+    fp8_max,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    # Single-load 1x128 blockwise quant + GLU epilogue for width <= 2048 (e.g. width=1152 -> 9 blocks of 128).
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_W)
+    mask = cols < width
+    gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+    if ACTIVATION == 0:
+        act = gate * tl.sigmoid(gate) * up
+    elif ACTIVATION == 1:
+        activated, _ = _gelu_tanh_terms(gate)
+        act = activated * up
+    elif ACTIVATION == 3:
+        capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
+        act = capped_gate * s * capped_up
+    else:
+        activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        act = activated * up_g
+    rounded = act.to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * width + cols, rounded, mask=mask)
+    rounded_f = tl.where(mask, rounded.to(tl.float32), 0.0)
+    # Reshape to [BLOCK_W // 128, 128] to quantize every 128-element contraction block!
+    N_BLKS: tl.constexpr = BLOCK_W // 128
+    blocks = tl.reshape(rounded_f, (N_BLKS, 128))
+    amax = tl.maximum(tl.max(tl.abs(blocks), axis=1), 1e-12)
+    scales = amax / fp8_max
+    blk_idx = tl.arange(0, N_BLKS)
+    blk_ok = (blk_idx * 128) < width
+    tl.store(scale_ptr + row * stride_scale + blk_idx, scales, mask=blk_ok)
+    q_blocks = (blocks / scales[:, None]).to(fp8_ptr.dtype.element_ty)
+    tl.store(fp8_ptr + row * width + cols, tl.reshape(q_blocks, (BLOCK_W,)), mask=mask)
+
+
+def _glu_fp8_b128_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine):
+    n_rows, width = gate.shape
+    assert width % 128 == 0 and width <= 2048
+    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    fp8 = torch.empty((n_rows, width), device=gate.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((n_rows, width // 128), device=gate.device, dtype=torch.float32)
+    if n_rows:
+        _glu_fp8_b128_fwd_kernel[(n_rows,)](
+            gate,
+            up,
+            out,
+            fp8,
+            scale,
+            n_rows,
+            width,
+            gate.stride(0),
+            up.stride(0),
+            scale.stride(0),
+            combine.alpha,
+            combine.limit,
+            E4M3_MAX,
+            ACTIVATION=combine.activation,
+            CLAMP_ACTIVATED=combine.clamp_activated,
+            UP_PLUS_ONE=combine.up_plus_one,
+            BLOCK_W=triton.next_power_of_2(width),
+            num_warps=4,
+        )
+    return out, fp8, scale
+
+
+class _FusedPackedGLUFp8B128(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, combine: GluCombine):
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        ctx.save_for_backward(rows2d)
+        ctx.combine, ctx.shape = combine, shape
+        out, fp8, scale = _glu_fp8_b128_forward(*_halves(rows2d, False), combine)
+        half = (*shape[:-1], shape[-1] // 2)
+        return out.view(half), fp8.view(half), scale.view(*shape[:-1], scale.shape[-1])
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_fp8, grad_scale):
+        (rows2d,) = ctx.saved_tensors
+        grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+        _glu_backward(*_halves(rows2d, False), grad_out, *_halves(grad, False), ctx.combine, 1)
+        return grad.view(ctx.shape), None
+
+
+def glu_fp8_b128_packed(gate_up: torch.Tensor, combine: GluCombine):
+    if gate_up.is_cuda and fused_glu_enabled() and (gate_up.shape[-1] // 2) % 128 == 0 and (gate_up.shape[-1] // 2) <= 2048:
+        return _FusedPackedGLUFp8B128.apply(gate_up, combine)
+    return glu_fp8_packed(gate_up, combine)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_fp8_rowwise_1pass_fwd_kernel(
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    fp8_ptr,
+    scale_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    alpha,
+    limit,
+    fp8_max,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_W)
+    mask = cols < width
+    gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+    if ACTIVATION == 0:
+        act = gate * tl.sigmoid(gate) * up
+    elif ACTIVATION == 1:
+        activated, _ = _gelu_tanh_terms(gate)
+        act = activated * up
+    elif ACTIVATION == 3:
+        capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
+        act = capped_gate * s * capped_up
+    else:
+        activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        act = activated * up_g
+    rounded = act.to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * width + cols, rounded, mask=mask)
+    rounded_f = tl.where(mask, rounded.to(tl.float32), 0.0)
+    amax = tl.maximum(tl.max(tl.abs(rounded_f), axis=0), 1e-12)
+    scale = amax / fp8_max
+    tl.store(scale_ptr + row, scale)
+    tl.store(fp8_ptr + row * width + cols, (rounded_f / scale).to(fp8_ptr.dtype.element_ty), mask=mask)
+
+
+def _glu_fp8_rowwise_1pass_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine):
+    n_rows, width = gate.shape
+    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    fp8 = torch.empty((n_rows, width), device=gate.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((n_rows, 1), device=gate.device, dtype=torch.float32)
+    if n_rows:
+        _glu_fp8_rowwise_1pass_fwd_kernel[(n_rows,)](
+            gate, up, out, fp8, scale, n_rows, width, gate.stride(0), up.stride(0),
+            combine.alpha, combine.limit, E4M3_MAX,
+            ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
+            UP_PLUS_ONE=combine.up_plus_one, BLOCK_W=triton.next_power_of_2(width), num_warps=4,
+        )
+    return out, fp8, scale
+
+
+class _FusedPackedGLUFp8Row1Pass(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, combine: GluCombine):
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        ctx.save_for_backward(rows2d)
+        ctx.combine, ctx.shape = combine, shape
+        out, fp8, scale = _glu_fp8_rowwise_1pass_forward(*_halves(rows2d, False), combine)
+        half = (*shape[:-1], shape[-1] // 2)
+        return out.view(half), fp8.view(half), scale.view(*shape[:-1], 1)
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_fp8, grad_scale):
+        (rows2d,) = ctx.saved_tensors
+        grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+        _glu_backward(*_halves(rows2d, False), grad_out, *_halves(grad, False), ctx.combine, 1)
+        return grad.view(ctx.shape), None
+
+
+def glu_fp8_rowwise_packed(gate_up: torch.Tensor, combine: GluCombine):
+    if gate_up.is_cuda and fused_glu_enabled() and (gate_up.shape[-1] // 2) <= 2048:
+        return _FusedPackedGLUFp8Row1Pass.apply(gate_up, combine)
+    return glu_fp8_packed(gate_up, combine)

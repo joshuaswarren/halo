@@ -1149,7 +1149,7 @@ def banded_attention_backward(
     return dq, dk, dv, dbias, dsink
 
 
-FORWARD_BLOCK_N = 32
+FORWARD_BLOCK_N = 128
 # The backward launch shape on cc 12.x: at Inkling-2-Mini's widths and 8,192 tokens a 1,024-window layer's forward and
 # backward take 5.28 ms against flex's 9.10, a full layer's 11.00 against 24.72 (HF job 6b12cf48dccc34da944ddb27).
 BACKWARD_TILES = {"dq_blocks": (128, 32), "dkdv_blocks": (64, 64), "dq_warps": 8, "dkdv_warps": 8, "num_stages": 1}
@@ -1176,7 +1176,7 @@ class BandedAttention(torch.autograd.Function):
             scaling,
             block_n=FORWARD_BLOCK_N,
             num_warps=8,
-            num_stages=2,
+            num_stages=1,
             has_padding=has_padding,
         )
         ctx.save_for_backward(query, key, value, position_bias, flat_sinks, first, valid, out, lse)

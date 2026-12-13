@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-E4M3_MAX = 448.0
+E4M3_MAX = tl.constexpr(448.0)
 _MAX_WIDTH = 16384
 
 

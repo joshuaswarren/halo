@@ -4,7 +4,11 @@ the checkpoint applies. CPU tests stub ``torch.cuda``'s availability and free-me
 
 import torch
 
-from halo.models.gradient_checkpointing import _adaptive_checkpoint, _adaptive_skip_free_bytes, _adaptive_skip_max_elems
+from halo.models.gradient_checkpointing import (
+    _adaptive_checkpoint,
+    _adaptive_skip_free_bytes,
+    _adaptive_skip_max_elems,
+)
 
 GiB = 1 << 30
 
@@ -62,9 +66,9 @@ def test_threshold_reads_the_env(monkeypatch):
     monkeypatch.setenv("HALO_CKPT_SKIP_FREE_GIB", "24")
     assert _adaptive_skip_free_bytes() == 24 * GiB
     monkeypatch.setenv("HALO_CKPT_SKIP_FREE_GIB", "junk")
-    assert _adaptive_skip_free_bytes() == 20 * GiB
+    assert _adaptive_skip_free_bytes() == 12 * GiB
     monkeypatch.delenv("HALO_CKPT_SKIP_FREE_GIB")
-    assert _adaptive_skip_free_bytes() == 20 * GiB
+    assert _adaptive_skip_free_bytes() == 12 * GiB
 
 
 def test_input_over_the_elements_line_keeps_the_checkpoint(monkeypatch):
@@ -94,6 +98,6 @@ def test_elements_threshold_reads_the_env(monkeypatch):
     monkeypatch.setenv("HALO_CKPT_SKIP_MAX_ELEMS", "12345")
     assert _adaptive_skip_max_elems() == 12_345
     monkeypatch.setenv("HALO_CKPT_SKIP_MAX_ELEMS", "junk")
-    assert _adaptive_skip_max_elems() == 6_000_000
+    assert _adaptive_skip_max_elems() == 25_000_000
     monkeypatch.delenv("HALO_CKPT_SKIP_MAX_ELEMS")
-    assert _adaptive_skip_max_elems() == 6_000_000
+    assert _adaptive_skip_max_elems() == 25_000_000

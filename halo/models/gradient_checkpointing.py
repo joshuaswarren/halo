@@ -129,7 +129,7 @@ def _adaptive_skip_free_bytes() -> int:
     try:
         return int(float(os.environ.get("HALO_CKPT_SKIP_FREE_GIB", "12")) * (1 << 30))
     except ValueError:
-        return 20 << 30
+        return 12 << 30
 
 
 def _adaptive_skip_max_elems() -> int:
@@ -138,12 +138,26 @@ def _adaptive_skip_max_elems() -> int:
     long sequence never retains the multi-GiB set that OOMs the point the full checkpoint fit (16k on the headline
     row) and never grows the 90 GiB peaks the skip bought nothing at. ``HALO_CKPT_SKIP_MAX_ELEMS`` sets the line."""
     try:
-        return int(os.environ.get("HALO_CKPT_SKIP_MAX_ELEMS", "10000000"))
+        return int(os.environ.get("HALO_CKPT_SKIP_MAX_ELEMS", "25000000"))
     except ValueError:
-        return 6_000_000
+        return 25_000_000
 
 
-def _adaptive_checkpoint(inner: Callable, min_free_bytes: int, max_elems: int) -> Callable:
+def _auto_skip_free_bytes(elems: int, base_min_free_bytes: int) -> int:
+    """Size-scaled free VRAM floor when ``HALO_CKPT_SKIP_FREE_GIB`` is unset: larger batches need more
+    headroom for backward recompute and head cross-entropy peaks."""
+    if elems <= 6_000_000:
+        return 7 << 30
+    if elems <= 12_000_000:
+        return 9 << 30
+    if elems <= 20_000_000:
+        return 15 << 30
+    return 27 << 30
+
+
+def _adaptive_checkpoint(
+    inner: Callable, min_free_bytes: int, max_elems: int, *, auto_scale: bool = False
+) -> Callable:
     """Outermost wrap on a checkpoint function: a call arriving while the device still holds ``min_free_bytes`` and
     the layer's input is under ``max_elems`` runs the function directly — the layer's activations stay on the graph,
     no recompute ever runs for it. Under either line the checkpoint applies, so skipped layers are committed but the
@@ -155,14 +169,13 @@ def _adaptive_checkpoint(inner: Callable, min_free_bytes: int, max_elems: int) -
     @functools.wraps(inner)
     def adaptive(function: Callable, *args, **kwargs):
         hidden = args[0] if args else None
-        if (
-            torch.is_grad_enabled()
-            and isinstance(hidden, torch.Tensor)
-            and hidden.numel() <= max_elems
-            and torch.cuda.is_available()
-            and torch.cuda.mem_get_info()[0] > min_free_bytes
-        ):
-            return function(*args, **kwargs)
+        if torch.is_grad_enabled() and isinstance(hidden, torch.Tensor):
+            elems = hidden.numel()
+            if elems < max_elems and torch.cuda.is_available():
+                needed_free = _auto_skip_free_bytes(elems, min_free_bytes) if auto_scale else min_free_bytes
+                avail = torch.cuda.mem_get_info()[0] + max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+                if avail > needed_free:
+                    return function(*args, **kwargs)
         return inner(function, *args, **kwargs)
 
     adaptive._adaptive_ckpt = True
@@ -174,15 +187,20 @@ def install_recompute_scopes(model) -> int:
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
     min_free = _adaptive_skip_free_bytes()
     max_elems = _adaptive_skip_max_elems()
+    auto_scale = "HALO_CKPT_SKIP_FREE_GIB" not in os.environ
     installed = 0
     for module in model.modules():
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = _adaptive_checkpoint(scoped_checkpoint_func(inner), min_free, max_elems)
+        module._gradient_checkpointing_func = _adaptive_checkpoint(
+            scoped_checkpoint_func(inner), min_free, max_elems, auto_scale=auto_scale
+        )
         installed += 1
     if installed:
-        from halo.models.grouped_checkpoint import install_grouped_checkpoint, install_layer_graphs
+        from halo.models.grouped_checkpoint import install_grouped_checkpoint, install_layer_graphs, tag_loop_experts
+
+        tag_loop_experts(model)
 
         if install_layer_graphs(model):
             logger.info("Dual-graph layer capture armed (HALO_LAYER_GRAPHS)")

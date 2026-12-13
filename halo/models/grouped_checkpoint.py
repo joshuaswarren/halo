@@ -248,10 +248,14 @@ _GRAPHS_SAMPLE_RG = 0
 
 
 def _layer_graphs_mode() -> str | None:
-    value = os.environ.get("HALO_LAYER_GRAPHS", "0")
-    if value in ("", "0"):
+    raw = os.environ.get("HALO_LAYER_GRAPHS")
+    if raw is None:
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+            return "layers"
         return None
-    return value if value in ("full", "full2", "full3", "full4") else "layers"
+    if raw in ("", "0"):
+        return None
+    return raw if raw in ("full", "full2", "full3", "full4") else "layers"
 
 
 def _layer_graphs_warmup() -> int:
@@ -291,7 +295,9 @@ def _layer_graphs_stride_table(tokens: int) -> int:
     subset decides the win), and n_fit jitters run to run at the free-memory boundary; the table
     pins the measured-best subset per size class deterministically. Memory still raises the stride
     above the table value when fewer calls fit."""
-    raw = os.environ.get("HALO_GRAPHS_STRIDE_TABLE", "")
+    raw = os.environ.get("HALO_GRAPHS_STRIDE_TABLE")
+    if raw is None:
+        return 1 if tokens <= 1536 else 999
     try:
         for entry in raw.split(","):
             bound, _, stride = entry.partition(":")
@@ -393,6 +399,21 @@ class _GraphedTailCall(torch.nn.Module):
 
     def forward(self, block_states, hidden_states):
         return self.norm(self.final_input(block_states, hidden_states)[0]).to(self.dtype)
+
+
+def tag_loop_experts(model) -> None:
+    text = _loop_text_model(model)
+    if text is None:
+        return
+    cfg = text.config
+    start = getattr(cfg, "loop_layer_index_start", -1)
+    end = getattr(cfg, "loop_layer_index_end", -1)
+    for i, layer in enumerate(text.layers):
+        is_loop = (start <= i < end)
+        for attr in ("mlp", "block_sparse_moe"):
+            m = getattr(layer, attr, None)
+            if m is not None:
+                m._is_loop_expert = is_loop
 
 
 def install_layer_graphs(model) -> int:
@@ -513,6 +534,20 @@ def _graphed_text_forward():
                     position_ids,
                 )
 
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+        num_loop_layers = loop_end - loop_start
+
+        if not state["ready"] and not state["failed"]:
+            tokens_per_call = inputs_embeds.shape[0] * inputs_embeds.shape[1]
+            expected_total = (
+                loop_start
+                + num_loop_layers * self.config.loop_num_passes
+                + (len(self.layers) - loop_end)
+            )
+            if max(_layer_graphs_stride(), _layer_graphs_stride_table(tokens_per_call)) >= expected_total:
+                state["failed"] = True
+
         if state["failed"]:
             # Pass the (cached) mask dict straight in: the stock forward accepts a prebuilt mapping,
             # so the un-graphed points skip the per-step mask construction too.
@@ -527,10 +562,6 @@ def _graphed_text_forward():
                 **kwargs,
             )
 
-        loop_start = self.config.loop_layer_index_start
-        loop_end = self.config.loop_layer_index_end
-        num_loop_layers = loop_end - loop_start
-
         if cache is not None and len(cache.layers) == self.config.num_hidden_layers:
             loop_cache_layers = cache.layers[loop_start:loop_end]
             cache.layers += [copy.deepcopy(layer) for layer in loop_cache_layers * (self.config.loop_num_passes - 1)]
@@ -539,7 +570,7 @@ def _graphed_text_forward():
         state["layers"] = layers
         ready = state["ready"]
         if not ready:
-            state["aux"] = os.environ.get("HALO_GRAPHS_AUX", "0").strip().lower() in (
+            state["aux"] = os.environ.get("HALO_GRAPHS_AUX", "1").strip().lower() in (
                 "1", "true", "yes", "on"
             )
             state["order"] = []
@@ -722,15 +753,16 @@ def _graphed_text_forward():
                 layer._gradient_checkpointing_func = fn
             try:
                 state["shims"] = _capture_layer_graphs(state)
-                try:
-                    state["shims"].update(_capture_aux_graphs(state))
-                except Exception as aux_exc:
-                    # Aux capture has its own pool and its own failure domain: keep the layer graphs.
-                    print(
-                        f"[layergraphs] aux capture failed, messages/tail stay eager: "
-                        f"{type(aux_exc).__name__}: {aux_exc}",
-                        flush=True,
-                    )
+                if state["shims"]:
+                    try:
+                        state["shims"].update(_capture_aux_graphs(state))
+                    except Exception as aux_exc:
+                        # Aux capture has its own pool and its own failure domain: keep the layer graphs.
+                        print(
+                            f"[layergraphs] aux capture failed, messages/tail stay eager: "
+                            f"{type(aux_exc).__name__}: {aux_exc}",
+                            flush=True,
+                        )
                 state["ready"] = True
                 print(f"[layergraphs] captured {len(state['shims'])} graphs", flush=True)
             except Exception as exc:
@@ -758,7 +790,8 @@ def _capture_layer_graphs(state):
     reserve_gib = _layer_graphs_budget()
     cap_gib = _layer_graphs_reserve_cap()
     if (reserve_gib or cap_gib) and torch.cuda.is_available():
-        free_bytes = torch.cuda.mem_get_info()[0] - reserve_gib * (1 << 30)
+        cached_slack = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+        free_bytes = torch.cuda.mem_get_info()[0] + cached_slack - reserve_gib * (1 << 30)
         est_per_call = _GRAPH_RETENTION_BYTES_PER_TOKEN * tokens_per_call
         n_fit = max(0, int(free_bytes // max(1, est_per_call)))
         if cap_gib:
@@ -773,6 +806,8 @@ def _capture_layer_graphs(state):
             )
             return {}
         stride = max(stride, -(-total // n))
+    if stride >= total:
+        return {}
     if stride > 1:
         order = order[::stride]
         print(
@@ -780,35 +815,42 @@ def _capture_layer_graphs(state):
             f"(stride {stride}), rest stay checkpointed",
             flush=True,
         )
+    if not order:
+        return {}
+    saved_gc = {id(layer): layer.gradient_checkpointing for layer in state["layers"]}
     graphed_layers = {id(state["specs"][key][1]) for key in order}
     for decoder_layer in state["layers"]:
         if id(decoder_layer) in graphed_layers:
             decoder_layer.gradient_checkpointing = False
-    callables = tuple(
-        _GraphedLayerCall(target, names, baked)
-        for key in order
-        for _, target, names, baked in (state["specs"][key],)
-    )
-    # Sample args must be detached clones: make_graphed_callables calls func(*args) directly on them in
-    # warmup and capture, and the recorded tensors carry grad_fn edges into the live step-1 graph. An
-    # autograd.grad over a shared ancestor frees checkpoint ctx slots the step-1 backward still needs.
-    sample_args = tuple(
-        tuple(
-            state["samples"][key][name]
-            .detach()
-            .clone()
-            .requires_grad_(state["samples"][key][name].requires_grad)
-            for name in state["specs"][key][2]
+    try:
+        callables = tuple(
+            _GraphedLayerCall(target, names, baked)
+            for key in order
+            for _, target, names, baked in (state["specs"][key],)
         )
-        for key in order
-    )
-    graphed = torch.cuda.make_graphed_callables(
-        callables,
-        sample_args,
-        num_warmup_iters=_layer_graphs_warmup(),
-        allow_unused_input=True,
-    )
-    return dict(zip(order, graphed))
+        sample_args = tuple(
+            tuple(
+                state["samples"][key][name]
+                .detach()
+                .clone()
+                .requires_grad_(state["samples"][key][name].requires_grad)
+                for name in state["specs"][key][2]
+            )
+            for key in order
+        )
+        graphed = torch.cuda.make_graphed_callables(
+            callables,
+            sample_args,
+            num_warmup_iters=_layer_graphs_warmup(),
+            allow_unused_input=True,
+        )
+        return dict(zip(order, graphed))
+    finally:
+        # Once captured, graphed invocations replay via CUDA graphs without invoking layer.forward;
+        # restoring gradient_checkpointing preserves checkpointing on any ungraphed pass of a loop layer.
+        for decoder_layer in state["layers"]:
+            if id(decoder_layer) in saved_gc:
+                decoder_layer.gradient_checkpointing = saved_gc[id(decoder_layer)]
 
 
 def _capture_aux_graphs(state):

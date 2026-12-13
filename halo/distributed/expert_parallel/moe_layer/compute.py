@@ -192,6 +192,7 @@ class EPExpertComputeMixin:
         also has a kernel for long groups, which these few rows per expert never reach."""
         experts, adapters_enabled = self.experts_per_rank, self._expert_adapters_enabled
         self._expert_adapters_enabled = True
+        self._warming_fp8 = True
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
@@ -209,6 +210,7 @@ class EPExpertComputeMixin:
                         warm_fp8_wgrad(*bank.shape, dtype, device)
         finally:
             self._expert_adapters_enabled = adapters_enabled
+            self._warming_fp8 = False
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """The expert activation over a synthetic ``[T, 2M]``, in the operand layout the compute path hands

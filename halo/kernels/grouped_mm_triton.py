@@ -16,7 +16,8 @@ import triton.language as tl
 _ROW_TILE, _COL_TILE, _K_TILE, _STAGES = 64, 64, 64, 4
 # Stages 4 -> 3 measured 2-3% faster on both projections at 512 rows/expert, flat at the narrow tile (HF job
 # 6b139b90dccc34da945109ae, 21-config sweep on the same card and shapes).
-_WIDE = (128, 128, 32, 4)
+_MID_WIDE = (64, 128, 64, 3, 4)
+_WIDE = (128, 128, 64, 3, 8)
 _WARPS = 4
 
 
@@ -139,7 +140,12 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
     out = torch.empty((n_rows, n_cols), device=mat_a.device, dtype=mat_a.dtype)
     if n_rows == 0 or n_cols == 0:
         return out
-    row_tile, col_tile, k_tile, stages = _WIDE if wide else (_ROW_TILE, _COL_TILE, _K_TILE, _STAGES)
+    if not wide:
+        row_tile, col_tile, k_tile, stages, warps = _ROW_TILE, _COL_TILE, _K_TILE, _STAGES, _WARPS
+    elif n_rows <= 384 * max(1, n_groups):
+        row_tile, col_tile, k_tile, stages, warps = _MID_WIDE
+    else:
+        row_tile, col_tile, k_tile, stages, warps = _WIDE
     # At most one partial tile per group beyond the full ones.
     grid = (triton.cdiv(n_cols, col_tile), triton.cdiv(n_rows, row_tile) + n_groups)
     _rows_by_group_kernel[grid](
@@ -157,7 +163,7 @@ def grouped_mm_rows(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor
         BLOCK_M=row_tile,
         BLOCK_N=col_tile,
         BLOCK_K=k_tile,
-        num_warps=_WARPS,
+        num_warps=warps,
         num_stages=stages,
     )
     return out
