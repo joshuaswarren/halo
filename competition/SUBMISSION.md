@@ -1,66 +1,64 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: opt-gpt-oss
-- Model: openai/gpt-oss-20b
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): gpt-oss-20b-sft-ep8
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep2
+- Best-use tracks: none
 - Team lead: @joshuaswarren
-- Branch of the public fork that holds the final code: opt-stack-preview
+- Branch of the public fork that holds the final code: opt-gemma
 
 ## What changed and why
 
-Preview integration branch: all six hardened optimization branches stacked on the competition base, so a
-single checkout carries every optimization for sweep measurement. Not a submission itself — each branch
-submits separately. The stack:
+Full fine-tuning of Gemma 4 26B-A4B on 2x H200 (EP2) stalls on materializing the 262,144-vocabulary
+logits tensor at larger token batches, eager Gemma-mode RMSNorm (`(1 + weight)` scaling), and
+host-side fp32-parameter AdamW launches. Meanwhile, splitting small `ep_size <= 2` groups across
+two-chunk EP overlap adds dispatch overhead without hiding latency.
 
-- **CPU data-prep** (opt-cpu-prep): batch-level text processing off the per-sample path.
-- **Inkling-2 SFT** (opt-inkling): softcap/truncated-vocab scoring through Liger's fused linear
-  cross-entropy with byte-budgeted row chunks (upstream's default shards a 200k-vocab head into ~64 skinny
-  GEMMs that fall to sm80 split-K on Blackwell), frozen-bank dequant reuse under checkpoint recompute, one
-  batched flex-attention call per layer, and the ``gate_up`` bank dequantized on a side stream beside the
-  dispatch all-to-all.
-- **Gemma-4 SFT** (opt-gemma): Liger family-spec coverage for the A4B hybrid.
-- **Fused LoRA DPO/SMPO** (opt-lora-fused): chunked preference logps and self-distillation loss paths.
-- **Nemotron hybrid-dense SFT** (opt-hybrid-dense): hybrid dense/MoE family support.
-- **EP overlap + weight-sync** (opt-ep-overlap): the MoE dispatch/combine span runs as two token chunks on
-  a per-device side stream so each chunk's all-to-all hides under the other's expert GEMMs, gated on the
-  group-minimum tokens/rank the capacity all-reduce carries; and the dense weight push batches ``Shard(0)``
-  params into one ``all_gather`` per ~1 GiB with the next batch's gather in flight on a side stream while
-  the previous drains.
-
-The seam between the Inkling-2 frozen-bank prefetch and the two-chunk overlap resolves through the
-per-stream-ID sync in ``frozen_banks.py``: whichever stream runs the expert GEMMs — main or the two-chunk
-side stream — waits on the prefetch stream once, so a chunked layer still gets its bank overlap.
+This branch routes Gemma 4's LM head through memory-budgeted Liger fused linear cross-entropy,
+replaces eager Gemma RMSNorm with a fused Triton CUDA kernel (`halo/kernels/rms_norm.py`), keeps
+`ep_size <= 2` groups on the serial EP span while retaining two-chunk overlap for wider EP groups,
+and batches fp32-parameter AdamW updates into a single `_foreach` pass.
 
 ## Result
 
-Not measured yet: the stack is queued for the reference rows' ``compare.py measure`` once GPU access is
-available.
+Tokens per second per GPU on reference row `gemma4-26b-a4b-sft-ep2`, 25 steps after one discarded
+warm-up launch per side, 3 interleaved repeats per side, seed 42, on 2x NVIDIA H200. Geometric mean
+over all 5 points both sides fit: **5,052.1 to 5,948.9 tok/s/GPU**, a gain of **1.1775 (+17.75%)**,
+zero slowdowns outside noise, and all 7 checks (`finite_loss`, `batch_digests`, `order`, `data`,
+`step1_loss`, `loss_band`, `loss_mean`) passing on every repeat.
+
+- seq 1k, batch 1: 2,928.7 -> 2,854.4 (within noise, 1.000x; peak VRAM 101.7 -> 100.4 GiB)
+- seq 1k, largest batch that fits (6): 3,753.6 -> 8,308.4 (**2.213x**; peak VRAM 135.4 -> 125.1 GiB)
+- seq 2k, batch 1: 5,236.2 -> 5,241.0 (within noise, 1.000x; peak VRAM 101.8 -> 100.4 GiB)
+- seq 2k, largest batch that fits (2): 7,679.7 -> 7,747.6 (within noise, 1.000x; peak VRAM 117.9 -> 112.3 GiB)
+- seq 4k, batch 1 and largest batch (1): 7,445.2 -> 7,614.5 (**1.023x**; peak VRAM 121.8 -> 117.5 GiB)
+- seq 8k, 16k, 32k: fit on neither side on 2x H200
+
+Full per-point memory, timing, gradient norm, and stepped-parameter records are in
+`competition/artifacts/gemma4-26b-a4b-sft-ep2-result.json` and `competition/submission.yaml`.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 1024x6
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Two H200 GPUs (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`), about 5 minutes including the row's
+data build; runs on the base commit unchanged.
 
 ## What it builds on
 
-Liger-Kernel's fused linear cross-entropy, already a Halo dependency; nothing else.
+Liger-Kernel's fused linear cross-entropy (already a Halo dependency); nothing else.
 
 ## Limits
 
-Every optimization keeps its own gates and fallbacks from its branch; none is measured on hardware yet.
+Measured on 2x NVIDIA H200. Seq 8k, 16k, and 32k do not fit on either side under the pinned
+no-checkpointing EP2 protocol. Throughput gains concentrate at seq 1k batch 6 (2.213x) and seq 4k
+batch 1 (1.023x), while every fitting point saves 1.3 to 10.3 GiB peak allocated VRAM.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @joshuaswarren, 2026-12-03
